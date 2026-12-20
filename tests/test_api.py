@@ -41,9 +41,14 @@ class ApiTest(unittest.TestCase):
             "customer_id": cid, "amount": amount, "currency": "BTC", "idempotency_key": key})
 
     # ------------------------------------------------------------------ basics
-    def test_health_and_config(self):
+    def test_health_config_and_ui(self):
         self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
         self.assertTrue(self.client.get("/api/config").json()["faucet_enabled"])
+        ui = self.client.get("/")
+        self.assertEqual(ui.status_code, 200)
+        self.assertIn("Crypto Payment Gateway", ui.text)
+        self.assertIn("default-src 'self'", ui.headers["content-security-policy"])
+        self.assertEqual(self.client.get("/static/app.js").status_code, 200)
 
     def test_admin_token_required(self):
         for headers in ({}, {"X-Admin-Token": "wrong"}):

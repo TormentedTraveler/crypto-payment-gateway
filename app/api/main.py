@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import hmac
 import logging
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.container import Container, build_container
@@ -15,6 +17,14 @@ from app.domain.models import Customer, Merchant, Payment, PaymentRequest
 from app.services.payment_service import MAX_AMOUNT
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+UI_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; "
+                               "img-src 'self' data:; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 class PaymentIn(BaseModel):
@@ -149,6 +159,19 @@ def create_app(container: Container | None = None) -> FastAPI:
     def get_payment(payment_id: str, merchant: Merchant = Depends(merchant_dep)):
         return respond(c.payments.get_payment(merchant, payment_id), created=False)
 
+    # ---------------------------------------------------------------------- UI
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(WEB_DIR / "index.html", headers=UI_HEADERS)
+
+    @app.middleware("http")
+    async def ui_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers.update(UI_HEADERS)
+        return response
+
+    app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
     return app
 
 
