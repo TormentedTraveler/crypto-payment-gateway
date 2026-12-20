@@ -4,6 +4,10 @@ import os
 from dataclasses import dataclass
 
 
+def _bool(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass
 class Settings:
     database_url: str = ""                    # set => PostgreSQL, empty => SQLite file
@@ -15,7 +19,8 @@ class Settings:
     required_confirmations: int = 1
     fee_reserve_sats: int = 10_000
     admin_token: str = ""
-    demo_seed: str = ""                       # mock mode: "alice=500000,bob=1000"
+    enable_faucet: bool = False               # regtest/mock only: fund wallets + mine blocks from the UI
+    mock_auto_confirmations: int = 0          # mock: 0 = wait for "mine block", like regtest
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -30,5 +35,6 @@ class Settings:
             required_confirmations=int(e("REQUIRED_CONFIRMATIONS", "1")),
             fee_reserve_sats=int(e("FEE_RESERVE_SATS", "10000")),
             admin_token=e("ADMIN_TOKEN", ""),
-            demo_seed=e("DEMO_SEED", ""),
+            enable_faucet=_bool(e("ENABLE_FAUCET", "false")),
+            mock_auto_confirmations=int(e("MOCK_AUTO_CONFIRMATIONS", "0")),
         )

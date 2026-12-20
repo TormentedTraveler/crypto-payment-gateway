@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.adapters.bitcoin_core_wallet import BitcoinCoreWallet
-from app.adapters.http_customer_data import HttpCustomerDataClient
+from app.adapters.bitcoin_core_wallet import BitcoinCoreWallet, RegtestFaucet
 from app.adapters.mock_wallet import MockWallet
-from app.adapters.sqlite_repositories import SqliteMerchantRepository, SqlitePaymentRepository
+from app.adapters.sqlite_repositories import (SqliteCustomerRepository, SqliteMerchantRepository,
+                                              SqlitePaymentRepository)
 from app.config import Settings
-from app.services.components import (BalanceChecker, CustomerVerifier, FixedFeePolicy,
-                                     MerchantAuthenticator, ReceiptGenerator)
+from app.services.components import (BalanceChecker, CustomerRegistry, CustomerVerifier,
+                                     FaucetService, FixedFeePolicy, MerchantAuthenticator,
+                                     ReceiptGenerator)
 from app.services.payment_service import PaymentService
 
 
@@ -17,36 +18,52 @@ from app.services.payment_service import PaymentService
 class Container:
     settings: Settings
     auth: MerchantAuthenticator
+    customers: CustomerRegistry
     payments: PaymentService
     receipts: ReceiptGenerator
+    faucet: FaucetService
+    wallet: object  # balances shown in the UI
 
 
 def build_wallet(s: Settings):
+    """Returns (wallet, faucet or None)."""
     if s.wallet_backend == "bitcoin":
-        return BitcoinCoreWallet(s.bitcoin_rpc_url, s.bitcoin_rpc_user, s.bitcoin_rpc_password)
-    seed = {k: int(v) for k, v in (p.split("=") for p in s.demo_seed.split(",") if p)}
-    return MockWallet(seed, fee=0)
+        w = BitcoinCoreWallet(s.bitcoin_rpc_url, s.bitcoin_rpc_user, s.bitcoin_rpc_password)
+        return w, (RegtestFaucet(w) if s.enable_faucet else None)
+    if s.wallet_backend != "mock":
+        raise ValueError(f"WALLET_BACKEND must be 'bitcoin' or 'mock', got '{s.wallet_backend}'")
+    w = MockWallet(fee=0, auto_confirmations=s.mock_auto_confirmations)
+    return w, (w if s.enable_faucet else None)
 
 
 def build_repositories(s: Settings):
     """Choose the storage adapter. Nothing else in the app knows which database is used."""
     if s.database_url:
-        from app.adapters.postgres_repositories import (PostgresMerchantRepository,
+        from app.adapters.postgres_repositories import (PostgresCustomerRepository,
+                                                        PostgresMerchantRepository,
                                                         PostgresPaymentRepository)
-        return PostgresPaymentRepository(s.database_url), PostgresMerchantRepository(s.database_url)
-    return SqlitePaymentRepository(s.database_path), SqliteMerchantRepository(s.database_path)
+        return (PostgresPaymentRepository(s.database_url), PostgresMerchantRepository(s.database_url),
+                PostgresCustomerRepository(s.database_url))
+    return (SqlitePaymentRepository(s.database_path), SqliteMerchantRepository(s.database_path),
+            SqliteCustomerRepository(s.database_path))
 
 
 def build_container(s: Settings | None = None) -> Container:
     s = s or Settings.from_env()
-    wallet = build_wallet(s)
-    payment_repo, merchant_repo = build_repositories(s)
+    wallet, faucet = build_wallet(s)
+    payment_repo, merchant_repo, customer_repo = build_repositories(s)
+    if isinstance(wallet, MockWallet):
+        # the mock keeps wallets in memory: recreate them (empty) for customers stored earlier
+        for c in customer_repo.list_all():
+            wallet.create_wallet(c.id)
+    customers = CustomerRegistry(customer_repo, wallet)
+    fee = s.fee_reserve_sats if s.wallet_backend == "bitcoin" else 0
     service = PaymentService(
         payments=payment_repo,
-        verifier=CustomerVerifier(wallet),
-        data_provider=HttpCustomerDataClient(),
-        balance_checker=BalanceChecker(wallet, FixedFeePolicy(s.fee_reserve_sats if s.wallet_backend == "bitcoin" else 0)),
+        verifier=CustomerVerifier(customers, wallet),
+        balance_checker=BalanceChecker(wallet, FixedFeePolicy(fee)),
         transfers=wallet,
         required_confirmations=s.required_confirmations,
     )
-    return Container(s, MerchantAuthenticator(merchant_repo), service, ReceiptGenerator())
+    return Container(s, MerchantAuthenticator(merchant_repo, wallet), customers, service,
+                     ReceiptGenerator(), FaucetService(faucet, customers), wallet)

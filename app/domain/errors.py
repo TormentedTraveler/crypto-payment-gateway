@@ -40,6 +40,14 @@ class PaymentNotFound(GatewayError):
     code, http_status = "PAYMENT_NOT_FOUND", 404
 
 
+class CustomerAlreadyExists(GatewayError):
+    code, http_status = "CUSTOMER_EXISTS", 409
+
+
+class FeatureDisabled(GatewayError):
+    code, http_status = "FEATURE_DISABLED", 403
+
+
 # ---- payment errors (payment is stored with a final status) ----
 class PaymentError(GatewayError):
     code, http_status = "PAYMENT_ERROR", 400
@@ -62,14 +70,6 @@ class InsufficientFunds(PaymentError):
     code, http_status, final_status = "INSUFFICIENT_FUNDS", 402, "REJECTED"
 
 
-class MerchantDataUnavailable(PaymentError):
-    code, http_status, final_status = "MERCHANT_DATA_UNAVAILABLE", 502, "FAILED"
-
-
-class InvalidCustomerData(PaymentError):
-    code, http_status, final_status = "INVALID_CUSTOMER_DATA", 502, "FAILED"
-
-
 class WalletUnavailable(PaymentError):
     code, http_status, final_status = "WALLET_UNAVAILABLE", 503, "FAILED"
 
@@ -84,3 +84,7 @@ class InternalError(PaymentError):
 
 class DuplicatePayment(Exception):
     """Raised by the repository when (merchant, idempotency_key) already exists."""
+
+
+class DuplicateCustomer(Exception):
+    """Raised by the repository when the customer id is already taken."""

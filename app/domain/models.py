@@ -1,6 +1,7 @@
 """Domain entities and the payment state machine. No I/O here."""
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,7 +16,7 @@ def utcnow() -> str:
 class PaymentStatus(str, Enum):
     CREATED = "CREATED"
     CUSTOMER_VERIFIED = "CUSTOMER_VERIFIED"
-    CUSTOMER_DATA_RECEIVED = "CUSTOMER_DATA_RECEIVED"
+    CUSTOMER_DATA_RECEIVED = "CUSTOMER_DATA_RECEIVED"  # legacy (merchant-callback flow), never entered now
     BALANCE_CONFIRMED = "BALANCE_CONFIRMED"
     PENDING_CONFIRMATION = "PENDING_CONFIRMATION"
     COMPLETED = "COMPLETED"
@@ -29,8 +30,8 @@ SUCCESS = {S.PENDING_CONFIRMATION, S.COMPLETED}
 
 _ALLOWED = {
     S.CREATED: {S.CUSTOMER_VERIFIED, S.REJECTED, S.FAILED},
-    S.CUSTOMER_VERIFIED: {S.CUSTOMER_DATA_RECEIVED, S.REJECTED, S.FAILED},
-    S.CUSTOMER_DATA_RECEIVED: {S.BALANCE_CONFIRMED, S.REJECTED, S.FAILED},
+    S.CUSTOMER_VERIFIED: {S.BALANCE_CONFIRMED, S.REJECTED, S.FAILED},
+    S.CUSTOMER_DATA_RECEIVED: {S.FAILED},
     S.BALANCE_CONFIRMED: {S.PENDING_CONFIRMATION, S.FAILED},
     S.PENDING_CONFIRMATION: {S.COMPLETED, S.FAILED},
     S.COMPLETED: set(),
@@ -43,14 +44,27 @@ class InvalidTransition(Exception):
     pass
 
 
+IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # customer ids double as wallet names
+
+
 @dataclass
 class Merchant:
     id: str
     name: str
     api_key_hash: str
-    callback_url: str      # where customer data is requested from
     payout_address: str    # where collected money is sent
     active: bool = True
+
+
+@dataclass
+class Customer:
+    """A merchant's customer, kept by the gateway itself (no callback to the merchant)."""
+    id: str                # globally unique; the wallet is named after it
+    merchant_id: str       # the only merchant allowed to charge this customer
+    name: str
+    email: str = ""
+    active: bool = True
+    created_at: str = field(default_factory=utcnow)
 
 
 @dataclass
