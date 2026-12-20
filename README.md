@@ -1,108 +1,137 @@
-# Payment Gateway Service
+# Crypto Payment Gateway
 
-Backend service that other services (merchants) call to collect payment from their customers
-through an open-source crypto wallet (Bitcoin Core, regtest/testnet).
+Merchants collect payments from their customers through an open-source crypto wallet
+(Bitcoin Core, regtest). The project includes a web dashboard, a REST API, a Selenium test suite and
+GitHub Actions CI/CD that deploys to a DigitalOcean droplet with Docker Compose.
 
-**Flow:** merchant request → authenticate → customer wallet exists? → ask merchant for customer
-data → second wallet request (balance) → transfer → receipt.
+**Payment sequence flow:** merchant request → authenticate → customer known, active and has a wallet →
+balance ≥ amount + fee → transfer to the merchant's payout address → receipt → confirmed on chain.
+
+| Document | Content |
+|---|---|
+| [docs/TEST_STRATEGY.md](docs/TEST_STRATEGY.md) | Test strategy (levels, Selenium design, techniques, environments, risks), sequence diagram |
+| [docs/TEST_CASES.md](docs/TEST_CASES.md) | 17 Selenium test cases (steps + expected results), traceability matrix |
+| [docs/FLAWS_AND_FIXES.md](docs/FLAWS_AND_FIXES.md) | Audit of the original version: 18 flaws found, how each was fixed, and what is still open |
+
+## What changed in v2
+
+- **No merchant callback service any more.** The gateway keeps its own customer records, and creating a
+  customer creates the wallet. Before, every payment called `GET <merchant>/customers/<id>`, served by
+  a demo service that was not deployed, so payments failed on the server.
+- **Web UI** at `/`: register / sign in, customers, faucet (test networks), pay with a live receipt,
+  payment history.
+- **Selenium suite** (`e2e/`), API tests, and a GitHub Actions pipeline with deploy.
+- Bitcoin fixes: exact amounts (no floats), a balance that counts own unconfirmed change, payout
+  addresses generated when missing, a merchant can only charge its own customers. Details are in the
+  flaws document.
 
 ## Architecture (hexagonal / ports & adapters)
 
 ```
-app/domain/      entities, payment state machine, errors          (no I/O)
+app/domain/      entities (Merchant, Customer, Payment), state machine, errors   (no I/O)
 app/ports.py     abstractions the core depends on
-app/services/    PaymentService + small single-purpose components  (core logic)
-app/adapters/    Bitcoin Core RPC, mock wallet, HTTP merchant client, SQLite
-app/api/         FastAPI endpoints (HTTP only)
+app/services/    PaymentService + single-purpose components (CustomerRegistry, CustomerVerifier,
+                 BalanceChecker, FaucetService, MerchantAuthenticator, ReceiptGenerator)
+app/adapters/    Bitcoin Core RPC (+ regtest faucet), mock wallet, SQLite, PostgreSQL
+app/api/         FastAPI endpoints, serves the UI
+app/web/         dashboard (plain HTML/CSS/JS, no build step)
 app/container.py composition root: the only place concrete classes are chosen
 ```
 
-## Where SOLID is implemented
-
 | Principle | Where |
 |---|---|
-| **S** Single Responsibility | `services/components.py`: `CustomerVerifier`, `BalanceChecker`, `ReceiptGenerator`, `MerchantAuthenticator`, `KeyedLocks` each do one thing. `PaymentService` only orchestrates. `api/main.py` only does HTTP. Repositories only persist. |
-| **O** Open/Closed | New wallet (Monero, Ethereum) = a new class in `adapters/` implementing the same methods. `PaymentService` is not edited. Fee logic is a `FeePolicy` strategy (`FixedFeePolicy` can be replaced by a dynamic estimator). |
-| **L** Liskov Substitution | `BitcoinCoreWallet` and `MockWallet` are interchangeable behind `WalletGateway` (same inputs, same domain errors). `tests/test_payment_service.py::WalletContract` is a shared contract test run against every adapter. |
-| **I** Interface Segregation | `ports.py` splits the wallet into `WalletLookup`, `BalanceProvider`, `TransferExecutor`. `CustomerVerifier` receives only `WalletLookup`, `BalanceChecker` only `BalanceProvider`. `WalletGateway` is just their union for adapters. |
-| **D** Dependency Inversion | `PaymentService.__init__` takes `PaymentRepository`, `CustomerDataProvider`, `TransferExecutor`... (abstractions). `container.py` injects the concrete classes. Tests inject fakes without patching anything. |
+| **S** | Each component in `services/components.py` does one thing. `PaymentService` only orchestrates. `api/main.py` only does HTTP. |
+| **O** | New wallet = new adapter class, `PaymentService` unchanged. Fees are a `FeePolicy` strategy. |
+| **L** | `BitcoinCoreWallet` / `MockWallet` and SQLite / PostgreSQL repositories pass the same contract tests. |
+| **I** | Wallet split into `WalletLookup`, `BalanceProvider`, `TransferExecutor`, `WalletProvisioner`, `Faucet`. |
+| **D** | Services take ports. `container.py` injects the concrete classes. Tests inject fakes. |
 
-Other patterns: State (payment lifecycle in `domain/models.py`), Adapter (wallets), Strategy (fees), Repository (storage).
-
-## Payment states
-
-`CREATED → CUSTOMER_VERIFIED → CUSTOMER_DATA_RECEIVED → BALANCE_CONFIRMED → PENDING_CONFIRMATION → COMPLETED`
-Failure endings: `REJECTED` (business refusal: no wallet, no funds, inactive) and `FAILED` (technical: merchant/wallet down).
-Illegal transitions raise `InvalidTransition`.
+Payment states: `CREATED → CUSTOMER_VERIFIED → BALANCE_CONFIRMED → PENDING_CONFIRMATION → COMPLETED`.
+Failure endings: `REJECTED` (business refusal) and `FAILED` (technical).
 
 ## API
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| POST | `/admin/merchants` | `X-Admin-Token` | register merchant, returns API key once |
-| POST | `/payments` | `X-API-Key` | collect payment, returns receipt (201) or error |
-| GET | `/payments/{id}` | `X-API-Key` | status/receipt; promotes to COMPLETED after confirmations |
-| GET | `/health` | none | liveness |
+| POST | `/admin/merchants` | `X-Admin-Token` | Register a merchant `{name, payout_address?}`. Returns the API key once. |
+| GET | `/merchant/me` | `X-API-Key` | Current merchant |
+| POST / GET | `/customers` | `X-API-Key` | Create a customer (+ wallet) / list them with balances |
+| GET / PATCH | `/customers/{id}` | `X-API-Key` | Details / `{active: bool}` |
+| POST | `/customers/{id}/fund` | `X-API-Key` | Faucet `{amount}`, test networks only (`ENABLE_FAUCET`) |
+| POST | `/dev/mine` | `X-API-Key` | Mine `{blocks}` to confirm transactions, test networks only |
+| POST | `/payments` | `X-API-Key` | Collect a payment. 201 receipt, 200 idempotent replay, or an error |
+| GET | `/payments`, `/payments/{id}` | `X-API-Key` | History / status (promotes to COMPLETED after confirmations) |
+| GET | `/health`, `/api/config` | – | Liveness / UI configuration |
 
-Amounts are integers in satoshi (no floats). Repeating a request with the same `idempotency_key`
-returns the original result and never charges twice (200 instead of 201).
+Amounts are integers in satoshi. Errors are always `{"error": {"code", "message"}}`:
+`UNAUTHORIZED 401`, `VALIDATION_ERROR 400`, `IDEMPOTENCY_CONFLICT 409`, `CUSTOMER_EXISTS 409`,
+`CUSTOMER_NOT_FOUND 404`, `WALLET_NOT_FOUND 404`, `CUSTOMER_INACTIVE 403`, `FEATURE_DISABLED 403`,
+`INSUFFICIENT_FUNDS 402`, `WALLET_UNAVAILABLE 503`, `TRANSFER_FAILED 502`.
 
-Error codes: `UNAUTHORIZED 401`, `VALIDATION_ERROR 400`, `IDEMPOTENCY_CONFLICT 409`,
-`WALLET_NOT_FOUND 404`, `CUSTOMER_NOT_FOUND 404`, `CUSTOMER_INACTIVE 403`,
-`INSUFFICIENT_FUNDS 402`, `MERCHANT_DATA_UNAVAILABLE 502`, `WALLET_UNAVAILABLE 503`, `TRANSFER_FAILED 502`.
-
-## Run the tests (no dependencies)
-
-```
-python3 -m unittest discover -s tests -v
-```
-
-## Quick demo (no blockchain, mock wallet)
+## Run locally (mock wallet, no blockchain)
 
 ```
-pip install -r requirements.txt
-python demo_merchant.py &                                   # fake merchant "ABC" on :9000
-export WALLET_BACKEND=mock DEMO_SEED=alice=500000 ADMIN_TOKEN=secret
-uvicorn app.api.main:app --port 8000 &
-
-curl -s -X POST localhost:8000/admin/merchants -H 'X-Admin-Token: secret' \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"ABC","callback_url":"http://localhost:9000","payout_address":"bc1qmerchant"}'
-# -> copy api_key
-
-curl -s -X POST localhost:8000/payments -H 'X-API-Key: <api_key>' -H 'Content-Type: application/json' \
-  -d '{"customer_id":"alice","amount":30000,"currency":"BTC","idempotency_key":"order-0001"}'
+python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+# bash:        WALLET_BACKEND=mock ENABLE_FAUCET=true ADMIN_TOKEN=secret uvicorn app.api.main:app --port 8000
+# PowerShell:  $env:WALLET_BACKEND="mock"; $env:ENABLE_FAUCET="true"; $env:ADMIN_TOKEN="secret"; uvicorn app.api.main:app --port 8000
 ```
 
-## Deploy on a VPS with a real open-source wallet (Bitcoin Core regtest)
+Open http://localhost:8000, register a merchant with admin token `secret`, then sign in with the key
+it shows.
 
-1. Install Docker on the server, copy this folder, `cp .env.example .env`, set strong secrets.
-2. `docker compose up -d --build`   (bitcoind is not exposed publicly, only the gateway on :8000)
-3. `./scripts/regtest_setup.sh alice 1.0`   creates and funds wallet `customer_alice`, prints a merchant payout address.
-4. Register the merchant (`/admin/merchants`) with that payout address, then call `/payments`.
-5. Regtest confirms only when a block is mined; to confirm a payment run `generatetoaddress 1 <addr>` (printed by the script), then `GET /payments/{id}`.
-6. Put Nginx/Caddy with HTTPS in front of port 8000 before exposing it.
+## Tests
 
-The Docker/Bitcoin Core part could not be run in my build environment (no network), so treat
-`docker-compose.yml` and `scripts/regtest_setup.sh` as untested on first run. The core logic and
-tests were executed (17 tests passing). The FastAPI layer was compile-checked only.
+```
+pytest tests -v                 # unit + API (+ PostgreSQL contract tests if TEST_DATABASE_URL is set)
+pytest e2e -v                   # Selenium: starts its own gateway, headless Chrome
+E2E_HEADLESS=0 pytest e2e -v    # watch the browser
+E2E_BASE_URL=http://<droplet>:8000 E2E_ADMIN_TOKEN=<token> pytest e2e -v   # against a deployment
+```
 
-## Database: SQLite or PostgreSQL
+Screenshots and page HTML of failed UI tests are saved in `e2e/artifacts/`.
 
-Storage is behind the `PaymentRepository` / `MerchantRepository` ports. Pick it with one setting:
+## Deploy (Docker Compose, Bitcoin Core regtest + PostgreSQL)
 
-- `DATABASE_URL` empty -> SQLite file (`DATABASE_PATH`), good for tests and the quick demo.
-- `DATABASE_URL=postgresql://user:pass@host:5432/dbname` -> PostgreSQL (`adapters/postgres_repositories.py`).
-  Tables are created automatically on startup. `pip install -r requirements-postgres.txt` installs `psycopg`.
+On the droplet, the first time:
 
-`docker compose up` already starts a PostgreSQL 16 container and points the gateway at it (see `.env.example`).
-Run the repository contract tests against Postgres with:
-`TEST_DATABASE_URL=postgresql://... python -m unittest discover -s tests -v` (skipped when not set).
+```
+mkdir -p ~/crypto-payment-gateway && cd ~/crypto-payment-gateway
+# put .env here: cp .env.example .env and set strong secrets (ADMIN_TOKEN, POSTGRES_PASSWORD
+# and DATABASE_URL must match, BITCOIN_RPC_PASSWORD). ENABLE_FAUCET=true only on regtest.
+docker compose up -d --build
+```
 
-## Known limitations / next steps
+The database schema upgrades itself on start, and existing merchants and payments are kept. An
+existing `customer_<id>` wallet in the node is reused when a customer with that id is created.
 
-- **Custodial model:** the service controls customer wallets inside the node (a wallet cannot be debited without its key).
-- **Locks are per process.** With several instances, replace `KeyedLocks` with a DB or Redis lock. With PostgreSQL the next step is `pg_advisory_lock` per customer instead of the in-process lock.
-- **Crash safety:** if the process dies between `transfer()` and saving `tx_id`, reconcile against the wallet's transaction list (a background job is the next step).
-- **Refunds (designed, not built):** `POST /payments/{id}/refunds`, new `Refund` entity with `REFUND_PENDING → REFUNDED/REFUND_FAILED`, sum of refunds ≤ original amount, funds flow back from the merchant payout wallet. It plugs in as a new `Refunder` port without changing `PaymentService`.
-- **Not included:** webhooks, rate limiting, KYC.
+## CI/CD (GitHub Actions, `.github/workflows/ci-cd.yml`)
+
+```
+push / PR ──► unit & API tests (SQLite + PostgreSQL service)
+                 ├─► Selenium e2e (headless Chrome, mock wallet)
+                 └─► Docker build + compose check + container health
+push to main ──► deploy: rsync code to droplet (keeps .env & volumes) → docker compose up -d --build
+               └─► smoke test /health → (optional) Selenium against the droplet
+```
+
+Repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Example |
+|---|---|
+| `DROPLET_HOST` | `203.0.113.10` |
+| `DROPLET_USER` | `root` (or a user in the `docker` group) |
+| `DROPLET_SSH_KEY` | private key whose public key is in the droplet's `~/.ssh/authorized_keys` |
+| `DROPLET_URL` | `http://203.0.113.10:8000` |
+| `DROPLET_APP_DIR` | optional, default `~/crypto-payment-gateway` |
+| `DROPLET_KNOWN_HOSTS` | optional, output of `ssh-keyscan <host>`; otherwise scanned at deploy time |
+| `ADMIN_TOKEN` | only for the optional production Selenium run |
+
+Set the repository variable `RUN_PRODUCTION_E2E=true` to also run the sequence-flow Selenium tests
+against the droplet after each deploy. The deploy job uses the `production` environment, so you can
+add required reviewers there.
+
+## Known limitations
+
+See "Still open" in [docs/FLAWS_AND_FIXES.md](docs/FLAWS_AND_FIXES.md): no HTTPS yet, the
+double-spend lock is per process (one worker), no reconciliation job, no rate limiting.
