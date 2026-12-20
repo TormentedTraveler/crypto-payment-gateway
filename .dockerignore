@@ -1,0 +1,11 @@
+.git
+.github
+.venv
+venv
+.env
+*.db
+__pycache__
+tests
+e2e
+docs
+reports
