@@ -28,6 +28,22 @@ class AuthenticationError(GatewayError):
     code, http_status = "UNAUTHORIZED", 401
 
 
+class InvalidCredentials(GatewayError):
+    code, http_status = "INVALID_CREDENTIALS", 401
+
+
+class CsrfError(GatewayError):
+    code, http_status = "CSRF_CHECK_FAILED", 403
+
+
+class EmailTaken(GatewayError):
+    code, http_status = "EMAIL_TAKEN", 409
+
+
+class TooManyAttempts(GatewayError):
+    code, http_status = "TOO_MANY_ATTEMPTS", 429
+
+
 class ValidationError(GatewayError):
     code, http_status = "VALIDATION_ERROR", 400
 
@@ -38,6 +54,14 @@ class IdempotencyConflict(GatewayError):
 
 class PaymentNotFound(GatewayError):
     code, http_status = "PAYMENT_NOT_FOUND", 404
+
+
+class CustomerAlreadyExists(GatewayError):
+    code, http_status = "CUSTOMER_EXISTS", 409
+
+
+class FeatureDisabled(GatewayError):
+    code, http_status = "FEATURE_DISABLED", 403
 
 
 # ---- payment errors (payment is stored with a final status) ----
@@ -62,14 +86,6 @@ class InsufficientFunds(PaymentError):
     code, http_status, final_status = "INSUFFICIENT_FUNDS", 402, "REJECTED"
 
 
-class MerchantDataUnavailable(PaymentError):
-    code, http_status, final_status = "MERCHANT_DATA_UNAVAILABLE", 502, "FAILED"
-
-
-class InvalidCustomerData(PaymentError):
-    code, http_status, final_status = "INVALID_CUSTOMER_DATA", 502, "FAILED"
-
-
 class WalletUnavailable(PaymentError):
     code, http_status, final_status = "WALLET_UNAVAILABLE", 503, "FAILED"
 
@@ -84,3 +100,11 @@ class InternalError(PaymentError):
 
 class DuplicatePayment(Exception):
     """Raised by the repository when (merchant, idempotency_key) already exists."""
+
+
+class DuplicateEmail(Exception):
+    """Raised by the repository when the merchant email is already registered."""
+
+
+class DuplicateCustomer(Exception):
+    """Raised by the repository when the customer id is already taken."""

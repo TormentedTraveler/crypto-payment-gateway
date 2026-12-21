@@ -2,29 +2,27 @@
 from __future__ import annotations
 
 import logging
-import time
-from typing import Callable, Tuple
+from typing import List, Tuple
 
 from app.domain.errors import (DuplicatePayment, GatewayError, IdempotencyConflict, InternalError,
-                               MerchantDataUnavailable, PaymentError, ValidationError)
+                               PaymentError, PaymentNotFound, ValidationError)
 from app.domain.models import Merchant, Payment, PaymentRequest, PaymentStatus as S
-from app.ports import CustomerDataProvider, PaymentRepository, TransferExecutor
+from app.ports import PaymentRepository, TransferExecutor
 from app.services.components import BalanceChecker, CustomerVerifier, KeyedLocks
 
 log = logging.getLogger("payments")
 
+MAX_AMOUNT = 21_000_000 * 100_000_000  # every bitcoin that will ever exist, in satoshi
+
 
 class PaymentService:
     def __init__(self, payments: PaymentRepository, verifier: CustomerVerifier,
-                 data_provider: CustomerDataProvider, balance_checker: BalanceChecker,
-                 transfers: TransferExecutor, required_confirmations: int = 1,
-                 supported_currencies=("BTC",), data_retries: int = 3,
-                 sleep: Callable[[float], None] = time.sleep):
-        self._payments, self._verifier, self._data = payments, verifier, data_provider
+                 balance_checker: BalanceChecker, transfers: TransferExecutor,
+                 required_confirmations: int = 1, supported_currencies=("BTC",)):
+        self._payments, self._verifier = payments, verifier
         self._balance, self._transfers = balance_checker, transfers
         self._required = required_confirmations
         self._currencies = set(supported_currencies)
-        self._retries, self._sleep = data_retries, sleep
         self._locks = KeyedLocks()
 
     # ------------------------------------------------------------------ public
@@ -53,11 +51,13 @@ class PaymentService:
         return payment, True
 
     def get_payment(self, merchant: Merchant, payment_id: str) -> Payment:
-        from app.domain.errors import PaymentNotFound
         p = self._payments.get(payment_id)
         if not p or p.merchant_id != merchant.id:
             raise PaymentNotFound(payment_id)
         return self.refresh(p)
+
+    def list_payments(self, merchant: Merchant, limit: int = 50) -> List[Payment]:
+        return [self.refresh(p) for p in self._payments.list_by_merchant(merchant.id, limit)]
 
     def refresh(self, p: Payment) -> Payment:
         """Promote PENDING_CONFIRMATION -> COMPLETED once the network confirms the transfer."""
@@ -72,30 +72,15 @@ class PaymentService:
 
     # ----------------------------------------------------------------- private
     def _run(self, p: Payment, merchant: Merchant) -> None:
-        self._verifier.verify_wallet(p.customer_id)                        # 1. wallet exists?
+        self._verifier.verify(merchant, p.customer_id)       # 1. known, active, has a wallet
         self._step(p, S.CUSTOMER_VERIFIED)
 
-        data = self._fetch_customer_data(merchant, p.customer_id)          # 2. data from merchant
-        self._verifier.validate_data(data, p.customer_id)
-        self._step(p, S.CUSTOMER_DATA_RECEIVED)
-
-        self._balance.ensure_sufficient(p.customer_id, p.amount)           # 3. second wallet call
+        self._balance.ensure_sufficient(p.customer_id, p.amount)  # 2. enough funds (+ fee)
         self._step(p, S.BALANCE_CONFIRMED)
 
         p.tx_id = self._transfers.transfer(p.customer_id, merchant.payout_address, p.amount)
-        self._step(p, S.PENDING_CONFIRMATION)                              # 4. money moved
-        self.refresh(p)                                                    # 5. completed if enough confirmations
-
-    def _fetch_customer_data(self, merchant: Merchant, customer_id: str) -> dict:
-        last: Exception | None = None
-        for attempt in range(1, self._retries + 1):
-            try:
-                return self._data.fetch(merchant, customer_id)
-            except MerchantDataUnavailable as e:
-                last = e
-                if attempt < self._retries:
-                    self._sleep(0.3 * attempt)
-        raise last  # type: ignore[misc]
+        self._step(p, S.PENDING_CONFIRMATION)                 # 3. money moved
+        self.refresh(p)                                       # 4. completed if confirmed already
 
     def _step(self, p: Payment, status: S) -> None:
         p.transition(status)
@@ -106,8 +91,8 @@ class PaymentService:
         self._payments.update(p)
 
     def _validate(self, req: PaymentRequest) -> None:
-        if req.amount <= 0:
-            raise ValidationError("amount must be a positive integer (smallest unit)")
+        if not isinstance(req.amount, int) or not 0 < req.amount <= MAX_AMOUNT:
+            raise ValidationError("amount must be a positive integer number of satoshi")
         if req.currency not in self._currencies:
             raise ValidationError(f"unsupported currency '{req.currency}'")
         if not req.customer_id or not req.idempotency_key:

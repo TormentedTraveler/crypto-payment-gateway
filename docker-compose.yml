@@ -4,7 +4,7 @@ services:
     command: >
       -regtest=1 -server=1 -fallbackfee=0.0002
       -rpcuser=${BITCOIN_RPC_USER} -rpcpassword=${BITCOIN_RPC_PASSWORD}
-      -rpcallowip=0.0.0.0/0 -rpcbind=0.0.0.0
+      -rpcbind=0.0.0.0 -rpcallowip=172.16.0.0/12 -rpcallowip=10.0.0.0/8 -rpcallowip=192.168.0.0/16
     volumes: [btc:/home/bitcoin/.bitcoin]
     restart: unless-stopped
 
@@ -21,14 +21,23 @@ services:
       retries: 10
     restart: unless-stopped
 
-  gateway:
-    build: .
+  gateway:                        # JSON API. Reached through the dashboard's /api proxy; published on
+    build: .                      # localhost only (set GATEWAY_BIND=0.0.0.0 to expose it directly).
     env_file: .env
-    ports: ["8000:8000"]
+    ports: ["${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000"]
     volumes: [data:/data]
     depends_on:
       bitcoind: {condition: service_started}
       postgres: {condition: service_healthy}
+    restart: unless-stopped
+
+  frontend:                       # merchant dashboard (Next.js): the public entry point
+    build: ./frontend
+    environment:
+      GATEWAY_URL: http://gateway:8000
+    ports: ["${FRONTEND_PORT:-3000}:3000"]
+    depends_on:
+      gateway: {condition: service_healthy}
     restart: unless-stopped
 
 volumes:
