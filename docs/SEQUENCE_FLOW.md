@@ -3,28 +3,35 @@
 This is the flow the Selenium automation tests. Message numbers (from `autonumber`) are the ones the
 step-by-step test [e2e/test_sequence_flow.py](../e2e/test_sequence_flow.py) refers to.
 
+"Dashboard" is the Next.js app in `frontend/`. The browser only talks to it; every `UI->>API` call
+goes through its `/api/*` route, which forwards the request (cookie and headers included) to the
+FastAPI gateway. A merchant's own server can call the same API with an `X-API-Key` header instead of
+a session.
+
 ## 1. Onboarding: merchant, customer, funds
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor A as Admin
     actor M as Merchant (browser)
-    participant UI as Dashboard
+    participant UI as Dashboard (Next.js)
     participant API as Gateway API
     participant DB as Database
     participant W as Wallet node (Bitcoin Core regtest)
 
-    A->>UI: Register merchant (admin token, name)
-    UI->>API: POST /admin/merchants  [X-Admin-Token]
+    M->>UI: Sign up (business name, email, password)
+    UI->>API: POST /auth/signup
     API->>W: getnewaddress (payouts wallet)
-    API->>DB: store merchant (API key hash only)
-    API-->>UI: 201 api_key (shown once), payout_address
-    M->>UI: Sign in with API key
-    UI->>API: GET /merchant/me  [X-API-Key]
-    API-->>UI: 200 merchant
+    API->>DB: store merchant (scrypt password hash, API key hash) and session (token hash)
+    API-->>UI: 201 merchant + Set-Cookie pgs_session (HttpOnly, SameSite=Strict)
+    M->>UI: Sign in later (email, password)
+    UI->>API: POST /auth/login
+    API-->>UI: 200 merchant + new session cookie
+    M->>UI: Developers → Generate API key (for the merchant's server)
+    UI->>API: POST /merchant/api-key  [session]
+    API-->>UI: 200 new key (shown once, old key revoked)
     M->>UI: Add customer (id, name, email)
-    UI->>API: POST /customers
+    UI->>API: POST /customers  [session]
     API->>W: createwallet customer_<id>
     API->>DB: store customer (owned by merchant)
     API-->>UI: 201 customer, balance 0
@@ -40,14 +47,14 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     actor M as Merchant (browser)
-    participant UI as Dashboard
+    participant UI as Dashboard (Next.js)
     participant API as Gateway API
     participant DB as Database
     participant W as Wallet node
 
     M->>UI: Pay (customer, amount, idempotency key)
-    UI->>API: POST /payments  [X-API-Key]
-    API->>API: authenticate merchant (SHA-256 of key)
+    UI->>API: POST /payments  [session cookie, or X-API-Key from a server]
+    API->>API: authenticate merchant (SHA-256 of session token or key)
     API->>DB: payment with (merchant, idempotency_key)?
     alt key already used
         DB-->>API: original payment
@@ -84,7 +91,7 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     actor M as Merchant (browser)
-    participant UI as Dashboard
+    participant UI as Dashboard (Next.js)
     participant API as Gateway API
     participant DB as Database
     participant W as Wallet node
@@ -127,10 +134,10 @@ stateDiagram-v2
 
 | Diagram | Messages | Verified by |
 |---|---|---|
-| 1. Onboarding | 1–5 register, 6–8 sign in, 9–13 add customer, 14–17 fund | `test_sequence_flow` steps 1–4 (TC-18), TC-01, TC-05, TC-08 |
-| 2. Payment, happy path | 1–4, 7–9, 12–13, 16–17, 20–23 | `test_sequence_flow` steps 5–7 (TC-18), TC-10 |
+| 1. Onboarding | 1–5 sign up, 6–8 sign in, 9–11 API key, 12–16 add customer, 17–20 fund | `test_sequence_flow` steps 1–5 (TC-18), TC-01, TC-04, TC-05, TC-08, TC-20 |
+| 2. Payment, happy path | 1–4, 7–9, 12–13, 16–17, 20–23 | `test_sequence_flow` steps 6–8 (TC-18), TC-10 |
 | 2. *alt* key already used | 5–6 | TC-19 `replay`, TC-13, TC-14 |
 | 2. *alt* customer refused | 10–11 | TC-19 `inactive_customer`, TC-12; unknown/other merchant in API + unit tests |
 | 2. *alt* insufficient funds | 14–15 | TC-19 `insufficient_funds`, TC-11 |
 | 2. *alt* node refuses | 18–19 | unit tests `test_wallet_down_during_transfer_fails`, `test_wallet_unreachable_on_balance_fails` (a broken node cannot be produced from the UI) |
-| 3. Confirmation | 1–7, history 8–10 | `test_sequence_flow` steps 8–9 (TC-18), TC-10, TC-16 |
+| 3. Confirmation | 1–7, history 8–10 | `test_sequence_flow` steps 9–10 (TC-18), TC-10, TC-16 |
