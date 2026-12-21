@@ -4,37 +4,31 @@ from e2e.pages.base_page import BasePage
 
 
 class AuthPage(BasePage):
-    """Signed-out screen: sign in with an API key, or register a merchant."""
+    """Sign-in and sign-up screens."""
 
-    def open(self) -> "AuthPage":
-        self.driver.get(self.base_url + "/")
-        self.visible("auth-view")
+    def open_login(self) -> "AuthPage":
+        self.open("/login")
+        self.visible("login-form")
         return self
 
-    # ------------------------------------------------------------ sign in
-    def sign_in(self, api_key: str) -> None:
-        self.type("api-key", api_key)
+    def open_signup(self) -> "AuthPage":
+        self.open("/signup")
+        self.visible("signup-form")
+        return self
+
+    def log_in(self, email: str, password: str) -> None:
+        self.type("login-email", email)
+        self.type("login-password", password)
         self.click("login-btn")
+
+    def sign_up(self, name: str, email: str, password: str) -> None:
+        self.type("signup-name", name)
+        self.type("signup-email", email)
+        self.type("signup-password", password)
+        self.click("signup-btn")
 
     def login_error(self) -> str:
         return self.text("login-error")
 
-    # ----------------------------------------------------------- register
-    def register(self, admin_token: str, name: str, payout_address: str = "") -> None:
-        self.type("admin-token", admin_token)
-        self.type("merchant-name", name)
-        self.type("payout-address", payout_address)
-        self.click("register-btn")
-
-    def registered_api_key(self) -> str:
-        self.visible("register-result")
-        return self.value("new-api-key")
-
-    def registered_payout_address(self) -> str:
-        return self.text("new-payout-address")
-
-    def register_error(self) -> str:
-        return self.text("register-error")
-
-    def use_new_key(self) -> None:
-        self.click("use-key-btn")
+    def signup_error(self) -> str:
+        return self.text("signup-error")

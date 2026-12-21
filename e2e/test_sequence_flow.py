@@ -13,7 +13,7 @@ import re
 
 import pytest
 
-from e2e.conftest import ARTIFACTS, assert_charged, unique
+from e2e.conftest import ARTIFACTS, PASSWORD, assert_charged, unique
 from e2e.pages.auth_page import AuthPage
 from e2e.pages.dashboard_page import DashboardPage
 
@@ -44,32 +44,37 @@ def flow(driver, request) -> FlowRecorder:
     return FlowRecorder(driver, request.node.name)
 
 
-def test_tc18_sequence_flow_step_by_step(driver, base_url, admin_token, api, flow):
-    auth = AuthPage(driver, base_url).open()
+def test_tc18_sequence_flow_step_by_step(driver, base_url, api, flow):
+    auth = AuthPage(driver, base_url).open_signup()
 
     # ---------------------------------------------------- diagram 1: onboarding
-    shop = unique("Sequence Shop")
-    auth.register(admin_token, shop)
-    key = auth.registered_api_key()
-    payout = auth.registered_payout_address()
-    assert key and payout
-    flow.step("Admin registers merchant", "onboarding 1-5")
-
-    auth.use_new_key()
+    shop, email = unique("Sequence Shop"), f"{unique('seq')}@example.com"
+    auth.sign_up(shop, email, PASSWORD)
     dash = DashboardPage(driver, base_url).wait_loaded()
     assert dash.merchant_name() == shop
-    flow.step("Merchant signs in with API key", "onboarding 6-8")
+    assert any(c["name"] == "pgs_session" and c["httpOnly"] for c in driver.get_cookies())
+    flow.step("Merchant signs up, session started", "onboarding 1-5")
+
+    dash.logout()
+    auth.log_in(email, PASSWORD)
+    dash.wait_loaded()
+    assert dash.merchant_name() == shop
+    flow.step("Merchant signs in with password", "onboarding 6-8")
+
+    key = dash.rotate_api_key()          # server-to-server credential; the test uses it to verify
+    assert api.call("GET", "/merchant/me", key=key)[1]["email"] == email
+    flow.step("API key issued on Developers page", "onboarding 9-11")
 
     cid = unique("customer")
     dash.add_customer(cid, "Sequence Customer", "seq@example.com")
     row = dash.customer_row(cid)
-    assert (row.status, row.balance) == ("active", "0")
+    assert (row.status, row.balance) == ("active", 0)
     assert api.customer(key, cid)["balance"] == 0          # the wallet exists in the node
-    flow.step("Customer added, wallet created", "onboarding 9-13")
+    flow.step("Customer added, wallet created", "onboarding 12-16")
 
     dash.fund(cid, 200_000)
     dash.wait_customer_balance(cid, 200_000)
-    flow.step("Wallet funded by faucet", "onboarding 14-17")
+    flow.step("Wallet funded by faucet", "onboarding 17-20")
 
     # ------------------------------------------------------- diagram 2: payment
     dash.pay(cid, 45_000, description="Sequence flow order")
@@ -85,9 +90,9 @@ def test_tc18_sequence_flow_step_by_step(driver, base_url, admin_token, api, flo
     receipt = dash.receipt()
     assert receipt["status"] == "PENDING_CONFIRMATION"
     assert receipt["tx"] not in ("", "—") and receipt["tx"] == server_view["tx_id"]
-    assert receipt["amount"].startswith("45000 sat") and receipt["replay"] == "No"
+    assert receipt["amount"] == 45_000 and receipt["replay"] == "No"
     assert dash.flow_steps()["PENDING_CONFIRMATION"] == "done"
-    assert dash.flow_steps()["COMPLETED"] == "todo"
+    assert dash.flow_steps()["COMPLETED"] == "current"
     assert_charged(api.balance(key, cid), 155_000)
     flow.step("Transfer sent, receipt shown", "payment 17, 20-23")
 
@@ -99,7 +104,7 @@ def test_tc18_sequence_flow_step_by_step(driver, base_url, admin_token, api, flo
     flow.step("Block mined, payment COMPLETED", "confirmation 1-7")
 
     row = dash.wait_payment_listed(payment_id)
-    assert (row.customer_id, row.amount, row.status) == (cid, "45000", "COMPLETED")
+    assert (row.customer_id, row.amount, row.status) == (cid, 45_000, "COMPLETED")
     flow.step("Payment in history", "confirmation 8-10")
 
 
@@ -114,7 +119,7 @@ ALT_BRANCHES = {
 @pytest.mark.parametrize("branch", [*ALT_BRANCHES, "replay"])
 def test_tc19_sequence_flow_alternative_branches(driver, base_url, api, merchant, flow, branch):
     key = merchant["api_key"]
-    AuthPage(driver, base_url).open().sign_in(key)
+    AuthPage(driver, base_url).open_login().log_in(merchant["email"], merchant["password"])
     dash = DashboardPage(driver, base_url).wait_loaded()
 
     if branch == "replay":  # alt "key already used": payment 5-6

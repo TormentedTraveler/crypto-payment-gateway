@@ -1,26 +1,24 @@
-"""TC-10..TC-17: the payment sequence flow
+"""TC-10..TC-17 and TC-20: the payment sequence flow
    merchant -> authenticate -> customer & wallet verified -> balance confirmed -> transfer -> receipt
-   -> confirmation on chain."""
+   -> confirmation on chain; plus API-key rotation for server-to-server calls."""
 import pytest
 
-from e2e.conftest import assert_charged, unique
+from e2e.conftest import PASSWORD, assert_charged, unique
 from e2e.pages.auth_page import AuthPage
 from e2e.pages.dashboard_page import DashboardPage
 
 
 @pytest.fixture
 def dash(driver, base_url, merchant) -> DashboardPage:
-    AuthPage(driver, base_url).open().sign_in(merchant["api_key"])
+    AuthPage(driver, base_url).open_login().log_in(merchant["email"], merchant["password"])
     return DashboardPage(driver, base_url).wait_loaded()
 
 
-def test_tc10_full_sequence_flow_end_to_end(driver, base_url, admin_token, api):
-    """Everything through the UI: register -> sign in -> add customer -> fund -> pay -> confirm."""
-    auth = AuthPage(driver, base_url).open()
-    auth.register(admin_token, unique("E2E Store"))
-    key = auth.registered_api_key()
-    auth.use_new_key()
+def test_tc10_full_sequence_flow_end_to_end(driver, base_url, api):
+    """Everything through the UI: sign up -> add customer -> fund -> pay -> confirm."""
+    AuthPage(driver, base_url).open_signup().sign_up(unique("E2E Store"), f"{unique('e2e')}@example.com", PASSWORD)
     dash = DashboardPage(driver, base_url).wait_loaded()
+    key = dash.rotate_api_key()              # only to verify balances from the test side
 
     cid = unique("buyer")
     dash.add_customer(cid, "Bob Buyer")
@@ -32,22 +30,22 @@ def test_tc10_full_sequence_flow_end_to_end(driver, base_url, admin_token, api):
     payment_id = dash.wait_receipt_for_new_payment()
     r = dash.receipt()
     assert r["status"] == "PENDING_CONFIRMATION"
-    assert r["customer"] == cid
-    assert r["amount"].startswith("30000 sat")
+    assert (r["customer"], r["amount"]) == (cid, 30_000)
     assert r["tx"] not in ("", "—")
     assert r["replay"] == "No"
     steps = dash.flow_steps()
     assert [steps[s] for s in ("CREATED", "CUSTOMER_VERIFIED", "BALANCE_CONFIRMED",
                                "PENDING_CONFIRMATION")] == ["done"] * 4
-    assert steps["COMPLETED"] == "todo"
+    assert steps["COMPLETED"] == "current"          # waiting for the next block
     assert_charged(api.balance(key, cid), 70_000)
 
     dash.mine_block()
     dash.wait_receipt_status("COMPLETED")
     assert dash.flow_steps()["COMPLETED"] == "done"
+    assert not dash.is_displayed("mine-btn")
 
     row = dash.wait_payment_listed(payment_id)
-    assert (row.customer_id, row.amount, row.status) == (cid, "30000", "COMPLETED")
+    assert (row.customer_id, row.amount, row.status) == (cid, 30_000, "COMPLETED")
 
 
 def test_tc11_insufficient_funds_is_rejected_and_nothing_moves(dash, api, merchant):
@@ -96,7 +94,8 @@ def test_tc14_reusing_key_with_different_amount_is_a_conflict(dash, api, merchan
     dash.wait_receipt_for_new_payment()
 
     dash.pay(cid, 25_000, idempotency_key=key)
-    assert "IDEMPOTENCY_CONFLICT" in dash.wait_text("pay-error", "IDEMPOTENCY_CONFLICT")
+    assert "different payment" in dash.wait_text("pay-error", "different payment")
+    assert dash.current_path() == "/dashboard/payments/new"
     assert_charged(api.balance(merchant["api_key"], cid), 80_000)
 
 
@@ -124,19 +123,25 @@ def test_tc16_history_shows_outcomes_and_is_private_per_merchant(dash, api, merc
 
     other = api.register_merchant()
     dash.logout()
-    AuthPage(dash.driver, dash.base_url).sign_in(other["api_key"])
+    AuthPage(dash.driver, dash.base_url).log_in(other["email"], other["password"])
     DashboardPage(dash.driver, dash.base_url).wait_loaded()
     assert dash.payments() == []
+    assert dash.is_displayed("payments-empty")
+
+    dash.open(f"/dashboard/payments/{good_id}")    # another merchant's payment, by URL
+    assert dash.attr("payment-not-found", "data-code") == "PAYMENT_NOT_FOUND"
+    assert not dash.is_displayed("receipt")
 
 
 def test_tc17_each_payment_gets_a_fresh_idempotency_key(dash, api, merchant):
     cid = api.create_customer(merchant["api_key"], fund=100_000)
-    dash.go("pay")
+    dash.open_new_payment()
     first_key = dash.idempotency_key()
     assert len(first_key) >= 8
 
     dash.pay(cid, 1_000)
     first_id = dash.wait_receipt_for_new_payment()
+    dash.open_new_payment()
     second_key = dash.idempotency_key()
     assert second_key != first_key
 
@@ -144,3 +149,18 @@ def test_tc17_each_payment_gets_a_fresh_idempotency_key(dash, api, merchant):
     second_id = dash.wait_receipt_for_new_payment(previous_id=first_id)
     assert second_id != first_id
     assert_charged(api.balance(merchant["api_key"], cid), 98_000)
+
+
+def test_tc20_rotating_api_key_revokes_the_old_one(dash, api, merchant):
+    old = merchant["api_key"]
+    assert api.call("GET", "/merchant/me", key=old)[0] == 200
+
+    new = dash.rotate_api_key()
+    assert len(new) >= 32 and new != old
+    assert dash.value("payout-address") == merchant["payout_address"]
+
+    assert api.call("GET", "/merchant/me", key=new)[1]["merchant_id"] == merchant["merchant_id"]
+    assert api.call("GET", "/merchant/me", key=old)[0] == 401
+    # the browser session is independent of API keys and keeps working
+    dash.nav("customers")
+    dash.visible("add-customer-btn")
