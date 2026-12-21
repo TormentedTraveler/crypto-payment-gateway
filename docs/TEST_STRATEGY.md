@@ -82,8 +82,13 @@ failure is, so the UI tests can concentrate on user-visible behaviour.
   API, as an independent oracle. TC-10 and TC-18 do *everything* through the UI, starting from sign-up.
 - **Sequence-flow script.** `test_sequence_flow.py` follows the diagram message by message. A
   `FlowRecorder` numbers each step, prints which diagram messages it covered, and screenshots the
-  verified state. One run documents the whole flow (`e2e/artifacts/sequence/`).
-- **Evidence.** A failing test saves a screenshot and the page HTML to `e2e/artifacts/`. The gateway log
+  verified state.
+- **Every test documents itself.** The same recorder is the `steps` fixture in `conftest.py`, used by
+  all 20 test cases. A test calls `steps.step("...")` only after that step's assertions passed, so each
+  screenshot shows a verified state. At the end of the session `e2e/artifacts/steps/index.html` is
+  written: a summary table (ID, title from the test's docstring, data row, number of steps, result)
+  and every step with its screenshot. A failing test adds a "FAILED" screenshot of where it stopped.
+- **Evidence.** Besides the step report, a failing test saves a screenshot and the page HTML to `e2e/artifacts/`. The gateway log
   and dashboard logs go to `e2e/artifacts/gateway.log` and `frontend.log`. CI uploads both, plus JUnit XML reports.
 - **Environments.** With no settings, the fixture starts a fresh gateway (mock wallet, faucet on, empty
   SQLite) and the production build of the dashboard (`node .next/standalone/server.js`, built first if
@@ -126,6 +131,7 @@ and dashboard images build, start and reach each other. Deployment only runs fro
 
 ## 8. Reporting
 
-JUnit XML (`reports/*.xml`) and failure screenshots are attached to every CI run as artifacts. Test
+JUnit XML (`reports/*.xml`), the step report (`e2e/artifacts/steps/index.html` with all screenshots)
+and failure screenshots are attached to every CI run as artifacts. Test
 cases with their expected results are listed in [TEST_CASES.md](TEST_CASES.md). Defects found while
 building the UI tests are recorded in [FLAWS_AND_FIXES.md](FLAWS_AND_FIXES.md) (F16, F17).

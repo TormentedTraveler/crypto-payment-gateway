@@ -9,8 +9,10 @@ droplet; the gateway there needs ENABLE_FAUCET=true.
 """
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -20,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -29,6 +32,7 @@ from selenium import webdriver
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 ARTIFACTS = ROOT / "e2e" / "artifacts"
+STEPS_DIR = ARTIFACTS / "steps"
 PASSWORD = "e2e-Password-123"
 
 
@@ -172,6 +176,92 @@ def api(base_url, admin_token) -> Api:
 def merchant(api) -> dict:
     """A fresh merchant account with email + password (and its API key for arranging data)."""
     return api.register_merchant()
+
+
+# ------------------------------------------------------------- step record
+_RUN: list[dict] = []      # every recorded test of this session, for the report
+
+
+class StepRecorder:
+    """Documents a test while it runs: numbers each verified step, prints it, and screenshots it.
+
+    Call ``steps.step(title, covers)`` AFTER the step's assertions passed, so the screenshot shows
+    the verified state. Screenshots: e2e/artifacts/steps/<test>/NN-<title>.png. At the end of the run
+    e2e/artifacts/steps/index.html lists every test with its steps and screenshots.
+    """
+
+    def __init__(self, driver, node):
+        self.driver, self.n = driver, 0
+        self.dir = STEPS_DIR / re.sub(r"[^\w-]", "_", node.name)
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.dir.mkdir(parents=True)
+        doc = (getattr(node, "function", None).__doc__ or "").strip()
+        match = re.match(r"test_tc(\d+)", node.name)
+        self.record = {"id": f"TC-{match.group(1)}" if match else node.name, "name": node.name,
+                       "file": node.path.name, "title": doc.splitlines()[0] if doc else node.name,
+                       "steps": [], "outcome": "not run"}
+        _RUN.append(self.record)
+        print()
+
+    def step(self, title: str, covers: str = "") -> None:
+        self.n += 1
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]
+        shot = self.dir / f"{self.n:02d}-{slug}.png"
+        self.driver.save_screenshot(str(shot))
+        self.record["steps"].append({"n": self.n, "title": title, "covers": covers,
+                                     "shot": shot.relative_to(STEPS_DIR).as_posix()})
+        print(f"  step {self.n}: {title:<48}" + (f" [{covers}]" if covers else "") + "  OK")
+
+
+@pytest.fixture
+def steps(driver, request) -> StepRecorder:
+    rec = StepRecorder(driver, request.node)
+    yield rec
+    rep = getattr(request.node, "rep_call", None)
+    rec.record["outcome"] = rep.outcome if rep else "error"
+    if rep is not None and rep.failed:       # the state the browser was in when it failed
+        shot = rec.dir / f"{rec.n + 1:02d}-FAILED.png"
+        driver.save_screenshot(str(shot))
+        rec.record["steps"].append({"n": rec.n + 1, "title": "FAILED here", "covers": "",
+                                    "shot": shot.relative_to(STEPS_DIR).as_posix()})
+
+
+def _write_report() -> None:
+    e = html.escape
+    rows, sections = [], []
+    for r in sorted(_RUN, key=lambda r: (r["id"], r["name"])):
+        anchor = re.sub(r"[^\w-]", "_", r["name"])
+        rows.append(f'<tr class="{e(r["outcome"])}"><td><a href="#{anchor}">{e(r["id"])}</a></td>'
+                    f'<td>{e(r["title"])}</td><td>{e(r["name"].split("[")[1][:-1]) if "[" in r["name"] else ""}</td>'
+                    f'<td>{len(r["steps"])}</td><td>{e(r["outcome"])}</td></tr>')
+        items = "".join(
+            f'<li><p><b>Step {s["n"]}.</b> {e(s["title"])}'
+            + (f' <span class="covers">{e(s["covers"])}</span>' if s["covers"] else "")
+            + f'</p><a href="{e(s["shot"])}"><img src="{e(s["shot"])}" alt=""></a></li>'
+            for s in r["steps"])
+        sections.append(f'<section id="{anchor}" class="{e(r["outcome"])}"><h2>{e(r["id"])}: {e(r["title"])}</h2>'
+                        f'<p class="meta">{e(r["file"])} · {e(r["name"])} · <b>{e(r["outcome"])}</b></p>'
+                        f'<ol>{items}</ol></section>')
+    passed = sum(r["outcome"] == "passed" for r in _RUN)
+    target = os.environ.get("E2E_BASE_URL") or "local stack (mock wallet)"
+    page = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Selenium run report</title>
+<style>body{{font:14px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:1100px;padding:0 1rem;color:#18181b}}
+table{{border-collapse:collapse;width:100%;margin:1rem 0 2rem}}td,th{{border-bottom:1px solid #e4e4e7;padding:.4rem .6rem;text-align:left}}
+tr.failed td,section.failed h2{{color:#b91c1c}}tr.passed td:last-child{{color:#15803d}}
+section{{border-top:2px solid #e4e4e7;padding-top:1rem;margin-top:2rem}}.meta{{color:#71717a}}
+ol{{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:1rem}}
+img{{width:100%;border:1px solid #e4e4e7;border-radius:6px}}.covers{{color:#71717a;font-size:12px}}</style></head><body>
+<h1>Selenium run report</h1>
+<p>{datetime.now():%Y-%m-%d %H:%M} · target: {e(target)} · {passed}/{len(_RUN)} executions passed.
+Steps and expected results: docs/TEST_CASES.md. Diagram messages: docs/SEQUENCE_FLOW.md.</p>
+<table><tr><th>ID</th><th>Test case</th><th>Data</th><th>Steps</th><th>Result</th></tr>{"".join(rows)}</table>
+{"".join(sections)}</body></html>"""
+    (STEPS_DIR / "index.html").write_text(page, encoding="utf-8")
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if _RUN:
+        _write_report()
 
 
 # ------------------------------------------------------------------ driver

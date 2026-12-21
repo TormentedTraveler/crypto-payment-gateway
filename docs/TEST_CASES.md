@@ -44,7 +44,7 @@ Run: `pytest e2e -v` (gateway and dashboard started automatically), or
 ## Sequence-flow automation (`e2e/test_sequence_flow.py`)
 
 Walks the diagrams in [SEQUENCE_FLOW.md](SEQUENCE_FLOW.md) message by message. Each step prints a log
-line with the diagram messages it covers and saves a screenshot to `e2e/artifacts/sequence/<test>/`.
+line with the diagram messages it covers and saves a screenshot to `e2e/artifacts/steps/<test>/`.
 Run: `pytest e2e/test_sequence_flow.py -v -s`.
 
 | ID | Title | Pre | Steps (diagram messages) | Expected result |
@@ -54,6 +54,9 @@ Run: `pytest e2e/test_sequence_flow.py -v -s`.
 
 The payment tests (TC-10…TC-17), TC-19 and TC-20 sign in through the form; only their data is arranged
 through the API.
+
+**Evidence:** every test case (not only TC-18/19) records its verified steps with a screenshot each.
+After a run, `e2e/artifacts/steps/index.html` shows the summary table and every step of every execution.
 
 **Total:** 20 test cases, 27 executions (parametrised cases count once per data row).
 

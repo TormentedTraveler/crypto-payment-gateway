@@ -124,7 +124,10 @@ E2E_REBUILD=1 pytest e2e -v     # rebuild the dashboard first (after frontend ch
 cd frontend && npm run lint && npm run typecheck && npm run build
 ```
 
-Screenshots and page HTML of failed UI tests are saved in `e2e/artifacts/`.
+Every run documents itself: each test case screenshots each verified step, and
+`e2e/artifacts/steps/index.html` lists all executions with their steps, screenshots and results.
+Open it in a browser after a run (or download the `e2e-report` artifact from CI). A failing test also
+saves a "FAILED" screenshot and its page HTML in `e2e/artifacts/`.
 
 ## Deploy (Docker Compose, Bitcoin Core regtest + PostgreSQL)
 
