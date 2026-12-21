@@ -39,7 +39,18 @@ Run: `pytest e2e -v` (local server started automatically), or
 | TC-16 | History shows outcomes and is private per merchant | Customers "ok" (funded) and "poor" (10 sat) | 1. Pay 5 000 from ok  2. Pay 5 000 from poor  3. Payments tab  4. Log out, sign in as another merchant, open Payments | Step 3: newest first. The first payment is pending/completed, the second is `REJECTED` / `INSUFFICIENT_FUNDS`. Step 4: empty list (no data from the previous merchant). |
 | TC-17 | Each payment gets a fresh idempotency key | Customer with 100 000 | 1. Note key  2. Pay 1 000  3. Note key  4. Pay 1 000 | The keys differ, two different payments are created, and the balance ≈ 98 000. |
 
-**Total:** 17 test cases, 22 executions (parametrised cases count once per data row).
+## Sequence-flow automation (`e2e/test_sequence_flow.py`)
+
+Walks the diagrams in [SEQUENCE_FLOW.md](SEQUENCE_FLOW.md) message by message. Each step prints a log
+line with the diagram messages it covers and saves a screenshot to `e2e/artifacts/sequence/<test>/`.
+Run: `pytest e2e/test_sequence_flow.py -v -s`.
+
+| ID | Title | Pre | Steps (diagram messages) | Expected result |
+|---|---|---|---|---|
+| TC-18 | Sequence flow, step by step (happy path) | Admin token | 1. Register merchant (onboarding 1-5)  2. Sign in (6-8)  3. Add customer (9-13)  4. Fund 200 000 (14-17)  5. Pay 45 000 (payment 1-4, 7)  6. Check steps (8-9, 12-13, 16)  7. Check receipt (17, 20-23)  8. Mine block (confirmation 1-7)  9. Payments tab (8-10) | Each step verified before its screenshot: key and payout address; signed in; wallet with 0; balance 200 000; payment stored on the server; *Customer verified* and *Balance confirmed* done; `PENDING_CONFIRMATION` with the server's tx id, balance ≈ 155 000; `COMPLETED` with all steps done; listed as `COMPLETED`. |
+| TC-19 | Sequence flow, alternative branches (×3) | Customer per branch | `insufficient_funds`: 1 000 sat, pay 50 000 (payment 14-15). `inactive_customer`: inactive, pay 50 000 (10-11). `replay`: pay 20 000 twice with one key (5-6) | Rejections: `REJECTED` + code, no tx, the flow stops at the failed step, balance unchanged. Replay: same payment id, "Replay: Yes", charged once. |
+
+**Total:** 19 test cases, 26 executions (parametrised cases count once per data row).
 
 ## Traceability (requirement → tests)
 

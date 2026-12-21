@@ -8,7 +8,8 @@ interface. It should also fail safely: no money moves on a rejection, and a requ
 **In scope**
 
 - Merchant dashboard (web UI) and the REST API behind it.
-- The payment flow and its state machine:
+- The payment flow and its state machine. The full diagrams (onboarding, payment with all `alt`
+  branches, confirmation, state machine) are in [SEQUENCE_FLOW.md](SEQUENCE_FLOW.md). Overview:
 
 ```mermaid
 sequenceDiagram
@@ -52,7 +53,7 @@ beyond Chrome (Firefox is supported by the fixture but not part of the gate).
 | Unit | pytest/unittest | `tests/test_payment_service.py` | Flow orchestration, state machine, idempotency, merchant isolation, faucet rules, amount conversion, with in-memory fakes. | Every push / PR |
 | Contract | pytest | `tests/test_repositories.py`, `WalletContract` | Each storage adapter (SQLite, PostgreSQL) and wallet adapter behaves the same (Liskov). Old database upgraded. | Every push (Postgres as a CI service) |
 | API | FastAPI TestClient | `tests/test_api.py` | HTTP status codes, error format, auth, headers, full flow over HTTP. | Every push / PR |
-| **End-to-end UI** | **Selenium 4 + pytest** | `e2e/` | **The sequence flow as a merchant sees it, in a real browser.** | Every push / PR (mock wallet), after deploy against the droplet (regtest, optional) |
+| **End-to-end UI** | **Selenium 4 + pytest** | `e2e/` (`test_sequence_flow.py` walks the diagram step by step) | **The sequence flow as a merchant sees it, in a real browser.** | Every push / PR (mock wallet), after deploy against the droplet (regtest, optional) |
 | Smoke | curl | CI `deploy` job | Deployed container answers `/health`. | After each deploy |
 
 The Selenium suite is the focus of this assignment. The lower levels make it cheap to pin down *where* a
@@ -73,6 +74,9 @@ failure is, so the UI tests can concentrate on user-visible behaviour.
   1 000 sat") are set up with direct HTTP calls, to keep tests fast and focused. The behaviour under
   test is always driven through the browser. Side effects (balances) are then checked again through the
   API, as an independent oracle. TC-10 does *everything* through the UI.
+- **Sequence-flow script.** `test_sequence_flow.py` follows the diagram message by message. A
+  `FlowRecorder` numbers each step, prints which diagram messages it covered, and screenshots the
+  verified state. One run documents the whole flow (`e2e/artifacts/sequence/`).
 - **Evidence.** A failing test saves a screenshot and the page HTML to `e2e/artifacts/`. The gateway log
   goes to `e2e/artifacts/server.log`. CI uploads both, plus JUnit XML reports.
 - **Environments.** With no settings, the fixture starts a fresh gateway (mock wallet, faucet on, empty

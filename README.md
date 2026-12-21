@@ -9,8 +9,9 @@ balance ≥ amount + fee → transfer to the merchant's payout address → recei
 
 | Document | Content |
 |---|---|
+| [docs/SEQUENCE_FLOW.md](docs/SEQUENCE_FLOW.md) | Mermaid sequence diagrams (onboarding, payment with every branch, confirmation) and the state machine |
 | [docs/TEST_STRATEGY.md](docs/TEST_STRATEGY.md) | Test strategy (levels, Selenium design, techniques, environments, risks), sequence diagram |
-| [docs/TEST_CASES.md](docs/TEST_CASES.md) | 17 Selenium test cases (steps + expected results), traceability matrix |
+| [docs/TEST_CASES.md](docs/TEST_CASES.md) | 19 Selenium test cases (steps + expected results), traceability matrix |
 | [docs/FLAWS_AND_FIXES.md](docs/FLAWS_AND_FIXES.md) | Audit of the original version: 18 flaws found, how each was fixed, and what is still open |
 
 ## What changed in v2
@@ -85,6 +86,7 @@ it shows.
 ```
 pytest tests -v                 # unit + API (+ PostgreSQL contract tests if TEST_DATABASE_URL is set)
 pytest e2e -v                   # Selenium: starts its own gateway, headless Chrome
+pytest e2e/test_sequence_flow.py -v -s   # the sequence-flow script, prints each step + screenshots
 E2E_HEADLESS=0 pytest e2e -v    # watch the browser
 E2E_BASE_URL=http://<droplet>:8000 E2E_ADMIN_TOKEN=<token> pytest e2e -v   # against a deployment
 ```
