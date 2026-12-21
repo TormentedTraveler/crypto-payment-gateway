@@ -47,10 +47,30 @@ jobs:
           name: unit-report
           path: reports/
 
+  # ------------------------------------------------------------------ dashboard
+  frontend:
+    name: Dashboard lint, typecheck & build (Next.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
   # ------------------------------------------------------------------ Selenium
   e2e:
     name: Selenium end-to-end (headless Chrome)
-    needs: unit
+    needs: [unit, frontend]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,8 +80,16 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build the dashboard
+        working-directory: frontend
+        run: npm ci && npm run build
       - uses: browser-actions/setup-chrome@v1
-      - name: Run Selenium suite (starts its own gateway with the mock wallet)
+      - name: Run Selenium suite (starts the gateway with the mock wallet + the dashboard)
         run: pytest e2e -v --junitxml=reports/e2e.xml
       - uses: actions/upload-artifact@v4
         if: always()
@@ -73,22 +101,25 @@ jobs:
 
   # ------------------------------------------------------------------ image
   docker:
-    name: Docker image & compose file
-    needs: unit
+    name: Docker images & compose file
+    needs: [unit, frontend]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: cp .env.example .env && docker compose config --quiet
       - run: docker build -t crypto-payment-gateway:${{ github.sha }} .
-      - name: Container starts and is healthy
+      - run: docker build -t crypto-payment-dashboard:${{ github.sha }} frontend
+      - name: Containers start and the dashboard reaches the gateway
         run: |
-          docker run -d --name gw -p 8000:8000 -e WALLET_BACKEND=mock -e DATABASE_PATH=/data/ci.db \
+          docker network create ci
+          docker run -d --name gateway --network ci -e WALLET_BACKEND=mock -e DATABASE_PATH=/data/ci.db \
             crypto-payment-gateway:${{ github.sha }}
-          for i in $(seq 1 30); do
-            curl -fsS localhost:8000/health && exit 0
+          docker run -d --name dashboard --network ci -p 3000:3000 crypto-payment-dashboard:${{ github.sha }}
+          for i in $(seq 1 40); do
+            curl -fsS localhost:3000/api/health && curl -fsS -o /dev/null localhost:3000/login && exit 0
             sleep 1
           done
-          docker logs gw
+          docker logs gateway; docker logs dashboard
           exit 1
 
   # ------------------------------------------------------------------ deploy
@@ -120,6 +151,7 @@ jobs:
           rsync -az --delete -e "ssh -i ~/.ssh/id_deploy" \
             --exclude .git --exclude .env --exclude .venv --exclude '*.db' \
             --exclude e2e/artifacts --exclude reports \
+            --exclude node_modules --exclude .next \
             ./ "$TARGET:$APP_DIR/"
       - name: Rebuild and restart with docker compose
         env:
@@ -132,7 +164,7 @@ jobs:
           URL: ${{ secrets.DROPLET_URL }}
         run: |
           for i in $(seq 1 30); do
-            curl -fsS "$URL/health" && exit 0
+            curl -fsS "$URL/api/health" && exit 0
             sleep 2
           done
           exit 1
@@ -152,11 +184,11 @@ jobs:
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
       - uses: browser-actions/setup-chrome@v1
-      - name: Run the sequence-flow tests on the deployed app (bitcoin regtest)
+      - name: Run the sequence-flow tests on the deployed dashboard (bitcoin regtest)
         env:
           E2E_BASE_URL: ${{ secrets.DROPLET_URL }}
           E2E_ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
-        run: pytest e2e -v -k "tc01 or tc10 or tc11 or tc13" --junitxml=reports/e2e-production.xml
+        run: pytest e2e -v -k "tc01 or tc10 or tc11 or tc13 or tc18" --junitxml=reports/e2e-production.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
