@@ -15,6 +15,9 @@ from app.container import build_container  # noqa: E402
 ADMIN = "test-admin-token"
 
 
+CSRF = {"X-Requested-With": "pgs-dashboard"}
+
+
 class ApiTest(unittest.TestCase):
     def setUp(self):
         fd, self.db = tempfile.mkstemp(suffix=".db")
@@ -41,14 +44,10 @@ class ApiTest(unittest.TestCase):
             "customer_id": cid, "amount": amount, "currency": "BTC", "idempotency_key": key})
 
     # ------------------------------------------------------------------ basics
-    def test_health_config_and_ui(self):
+    def test_health_and_config(self):
         self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
-        self.assertTrue(self.client.get("/api/config").json()["faucet_enabled"])
-        ui = self.client.get("/")
-        self.assertEqual(ui.status_code, 200)
-        self.assertIn("Crypto Payment Gateway", ui.text)
-        self.assertIn("default-src 'self'", ui.headers["content-security-policy"])
-        self.assertEqual(self.client.get("/static/app.js").status_code, 200)
+        cfg = self.client.get("/config").json()
+        self.assertTrue(cfg["faucet_enabled"] and cfg["signup_enabled"])
 
     def test_admin_token_required(self):
         for headers in ({}, {"X-Admin-Token": "wrong"}):
@@ -150,6 +149,79 @@ class ApiTest(unittest.TestCase):
         restarted = TestClient(create_app(build_container(self.settings)))
         r = restarted.get("/customers/alice", headers=self.h)
         self.assertEqual(r.json()["balance"], 0)  # wallet exists again (empty), customer kept
+
+
+class SessionApiTest(ApiTest):
+    """Dashboard sign-in with email + password and an HttpOnly session cookie."""
+
+    def signup(self, email="owner@example.com", password="longenough", client=None):
+        return (client or self.client).post("/auth/signup", headers=CSRF,
+                                            json={"name": "Coffee Co", "email": email, "password": password})
+
+    def test_signup_sets_httponly_session_cookie(self):
+        r = self.signup()
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(r.json()["email"], "owner@example.com")
+        cookie = r.headers["set-cookie"]
+        for part in ("pgs_session=", "HttpOnly", "SameSite=strict", "Path=/"):
+            self.assertIn(part.lower(), cookie.lower())
+        self.assertEqual(self.client.get("/merchant/me").json()["name"], "Coffee Co")
+
+    def test_login_logout(self):
+        self.signup()
+        self.client.post("/auth/logout", headers=CSRF)
+        self.assertEqual(self.client.get("/merchant/me").status_code, 401)
+        bad = self.client.post("/auth/login", headers=CSRF, json={"email": "owner@example.com", "password": "nope-nope"})
+        self.assertEqual((bad.status_code, bad.json()["error"]["code"]), (401, "INVALID_CREDENTIALS"))
+        ok = self.client.post("/auth/login", headers=CSRF, json={"email": "Owner@Example.com", "password": "longenough"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(self.client.get("/merchant/me").status_code, 200)
+
+    def test_duplicate_email_and_weak_password(self):
+        self.signup()
+        other = TestClient(self.client.app)
+        r = self.signup(client=other)
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, "EMAIL_TAKEN"))
+        r = self.signup(email="new@example.com", password="short", client=other)
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (400, "VALIDATION_ERROR"))
+
+    def test_cookie_writes_need_csrf_header(self):
+        self.signup()
+        r = self.client.post("/customers", json={"customer_id": "c1", "name": "C"})
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (403, "CSRF_CHECK_FAILED"))
+        self.assertEqual(self.client.post("/customers", headers=CSRF, json={"customer_id": "c1", "name": "C"}).status_code, 201)
+        self.assertEqual(self.client.get("/customers").status_code, 200)   # reads need no header
+        r = self.client.post("/auth/login", json={"email": "owner@example.com", "password": "longenough"})
+        self.assertEqual(r.status_code, 403)                                # login too
+
+    def test_full_flow_with_session(self):
+        self.signup()
+        self.client.post("/customers", headers=CSRF, json={"customer_id": "bob", "name": "Bob"})
+        self.client.post("/customers/bob/fund", headers=CSRF, json={"amount": 50_000})
+        r = self.client.post("/payments", headers=CSRF, json={
+            "customer_id": "bob", "amount": 20_000, "idempotency_key": "order-session-1"})
+        self.assertEqual((r.status_code, r.json()["status"]), (201, "PENDING_CONFIRMATION"))
+
+    def test_rotate_api_key_requires_session(self):
+        self.assertEqual(self.client.post("/merchant/api-key", headers=self.h).status_code, 401)
+        self.signup()
+        key = self.client.post("/merchant/api-key", headers=CSRF).json()["api_key"]
+        anon = TestClient(self.client.app)
+        self.assertEqual(anon.get("/merchant/me", headers={"X-API-Key": key}).json()["email"], "owner@example.com")
+
+    def test_admin_can_create_account_with_password(self):
+        r = self.client.post("/admin/merchants", headers={"X-Admin-Token": ADMIN},
+                             json={"name": "Shop", "email": "shop@example.com", "password": "longenough"})
+        self.assertEqual(r.status_code, 201)
+        self.assertTrue(r.json()["api_key"])
+        ok = self.client.post("/auth/login", headers=CSRF, json={"email": "shop@example.com", "password": "longenough"})
+        self.assertEqual(ok.status_code, 200)
+
+    def test_signup_disabled(self):
+        self.settings.allow_signup = False
+        client = TestClient(create_app(build_container(self.settings)))
+        r = self.signup(client=client)
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (403, "FEATURE_DISABLED"))
 
 
 if __name__ == "__main__":

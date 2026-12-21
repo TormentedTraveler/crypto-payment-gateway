@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from app.adapters.bitcoin_core_wallet import BitcoinCoreWallet, RegtestFaucet
 from app.adapters.mock_wallet import MockWallet
 from app.adapters.sqlite_repositories import (SqliteCustomerRepository, SqliteMerchantRepository,
-                                              SqlitePaymentRepository)
+                                              SqlitePaymentRepository, SqliteSessionRepository)
 from app.config import Settings
+from app.services.accounts import AccountService
 from app.services.components import (BalanceChecker, CustomerRegistry, CustomerVerifier,
                                      FaucetService, FixedFeePolicy, MerchantAuthenticator,
                                      ReceiptGenerator)
@@ -18,6 +19,7 @@ from app.services.payment_service import PaymentService
 class Container:
     settings: Settings
     auth: MerchantAuthenticator
+    accounts: AccountService
     customers: CustomerRegistry
     payments: PaymentService
     receipts: ReceiptGenerator
@@ -41,17 +43,18 @@ def build_repositories(s: Settings):
     if s.database_url:
         from app.adapters.postgres_repositories import (PostgresCustomerRepository,
                                                         PostgresMerchantRepository,
-                                                        PostgresPaymentRepository)
+                                                        PostgresPaymentRepository,
+                                                        PostgresSessionRepository)
         return (PostgresPaymentRepository(s.database_url), PostgresMerchantRepository(s.database_url),
-                PostgresCustomerRepository(s.database_url))
+                PostgresCustomerRepository(s.database_url), PostgresSessionRepository(s.database_url))
     return (SqlitePaymentRepository(s.database_path), SqliteMerchantRepository(s.database_path),
-            SqliteCustomerRepository(s.database_path))
+            SqliteCustomerRepository(s.database_path), SqliteSessionRepository(s.database_path))
 
 
 def build_container(s: Settings | None = None) -> Container:
     s = s or Settings.from_env()
     wallet, faucet = build_wallet(s)
-    payment_repo, merchant_repo, customer_repo = build_repositories(s)
+    payment_repo, merchant_repo, customer_repo, session_repo = build_repositories(s)
     if isinstance(wallet, MockWallet):
         # the mock keeps wallets in memory: recreate them (empty) for customers stored earlier
         for c in customer_repo.list_all():
@@ -65,5 +68,7 @@ def build_container(s: Settings | None = None) -> Container:
         transfers=wallet,
         required_confirmations=s.required_confirmations,
     )
-    return Container(s, MerchantAuthenticator(merchant_repo, wallet), customers, service,
-                     ReceiptGenerator(), FaucetService(faucet, customers), wallet)
+    auth = MerchantAuthenticator(merchant_repo, wallet)
+    accounts = AccountService(merchant_repo, session_repo, auth, allow_signup=s.allow_signup)
+    return Container(s, auth, accounts, customers, service, ReceiptGenerator(),
+                     FaucetService(faucet, customers), wallet)

@@ -7,8 +7,8 @@ import psycopg
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
-from app.domain.errors import DuplicateCustomer, DuplicatePayment
-from app.domain.models import Customer, Merchant, Payment, PaymentStatus
+from app.domain.errors import DuplicateCustomer, DuplicateEmail, DuplicatePayment
+from app.domain.models import Customer, Merchant, Payment, PaymentStatus, Session
 
 # Every statement is idempotent, so it also upgrades a database made by an older version.
 # callback_url is a leftover of the removed merchant-callback flow; kept so old rows still load.
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS merchants (
   payout_address TEXT NOT NULL,
   active BOOLEAN NOT NULL DEFAULT TRUE);
 ALTER TABLE merchants ALTER COLUMN callback_url SET DEFAULT '';
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS email TEXT UNIQUE;
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS payments (
   id TEXT PRIMARY KEY,
   merchant_id TEXT NOT NULL REFERENCES merchants(id),
@@ -48,11 +50,15 @@ CREATE TABLE IF NOT EXISTS customers (
   created_at TEXT NOT NULL,
   seq BIGSERIAL);
 CREATE INDEX IF NOT EXISTS customers_merchant_idx ON customers (merchant_id, seq);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id),
+  expires_at BIGINT NOT NULL);
 """
 
 PAYMENT_COLS = ("id, merchant_id, customer_id, amount, currency, description, idempotency_key, "
                 "status, tx_id, failure_code, failure_message, created_at, updated_at")
-MERCHANT_COLS = "id, name, api_key_hash, payout_address, active"
+MERCHANT_COLS = "id, name, api_key_hash, payout_address, active, email, password_hash"
 CUSTOMER_COLS = "id, merchant_id, name, email, active, created_at"
 
 
@@ -112,15 +118,57 @@ class PostgresPaymentRepository(_Base):
 
 class PostgresMerchantRepository(_Base):
     def add(self, m: Merchant) -> None:
+        try:
+            with self._conn() as c:
+                c.execute(f"INSERT INTO merchants ({MERCHANT_COLS}) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                          (m.id, m.name, m.api_key_hash, m.payout_address, m.active,
+                           m.email or None, m.password_hash))
+        except UniqueViolation as e:
+            if "email" in str(e):
+                raise DuplicateEmail()
+            raise
+
+    def update(self, m: Merchant) -> None:
         with self._conn() as c:
-            c.execute(f"INSERT INTO merchants ({MERCHANT_COLS}) VALUES (%s,%s,%s,%s,%s)",
-                      (m.id, m.name, m.api_key_hash, m.payout_address, m.active))
+            c.execute("UPDATE merchants SET name=%s, api_key_hash=%s, payout_address=%s, active=%s,"
+                      " email=%s, password_hash=%s WHERE id=%s",
+                      (m.name, m.api_key_hash, m.payout_address, m.active, m.email or None,
+                       m.password_hash, m.id))
+
+    def get(self, merchant_id: str) -> Optional[Merchant]:
+        return self._one("id", merchant_id)
 
     def get_by_key_hash(self, key_hash: str) -> Optional[Merchant]:
+        return self._one("api_key_hash", key_hash)
+
+    def get_by_email(self, email: str) -> Optional[Merchant]:
+        return self._one("email", email)
+
+    def _one(self, column: str, value: str) -> Optional[Merchant]:
         with self._conn() as c:
-            r = c.execute(f"SELECT {MERCHANT_COLS} FROM merchants WHERE api_key_hash=%s",
-                          (key_hash,)).fetchone()
+            r = c.execute(f"SELECT {MERCHANT_COLS} FROM merchants WHERE {column}=%s", (value,)).fetchone()
         return Merchant(**r) if r else None
+
+
+class PostgresSessionRepository(_Base):
+    def add(self, s: Session) -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO sessions (token_hash, merchant_id, expires_at) VALUES (%s,%s,%s)",
+                      (s.token_hash, s.merchant_id, s.expires_at))
+
+    def get(self, token_hash: str) -> Optional[Session]:
+        with self._conn() as c:
+            r = c.execute("SELECT token_hash, merchant_id, expires_at FROM sessions WHERE token_hash=%s",
+                          (token_hash,)).fetchone()
+        return Session(**r) if r else None
+
+    def delete(self, token_hash: str) -> None:
+        with self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE token_hash=%s", (token_hash,))
+
+    def delete_expired(self, now: int) -> None:
+        with self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE expires_at <= %s", (now,))
 
 
 class PostgresCustomerRepository(_Base):

@@ -21,6 +21,8 @@ class Settings:
     admin_token: str = ""
     enable_faucet: bool = False               # regtest/mock only: fund wallets + mine blocks from the UI
     mock_auto_confirmations: int = 0          # mock: 0 = wait for "mine block", like regtest
+    allow_signup: bool = True                 # public "Create account" page
+    cookie_secure: bool = False               # set true once the site is served over HTTPS
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -37,4 +39,6 @@ class Settings:
             admin_token=e("ADMIN_TOKEN", ""),
             enable_faucet=_bool(e("ENABLE_FAUCET", "false")),
             mock_auto_confirmations=int(e("MOCK_AUTO_CONFIRMATIONS", "0")),
+            allow_signup=_bool(e("ALLOW_SIGNUP", "true")),
+            cookie_secure=_bool(e("COOKIE_SECURE", "false")),
         )

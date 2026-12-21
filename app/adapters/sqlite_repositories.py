@@ -5,8 +5,8 @@ import sqlite3
 from contextlib import contextmanager
 from typing import List, Optional
 
-from app.domain.errors import DuplicateCustomer, DuplicatePayment
-from app.domain.models import Customer, Merchant, Payment, PaymentStatus
+from app.domain.errors import DuplicateCustomer, DuplicateEmail, DuplicatePayment
+from app.domain.models import Customer, Merchant, Payment, PaymentStatus, Session
 
 # callback_url is a leftover of the removed merchant-callback flow; kept so old databases still work.
 SCHEMA = """
@@ -23,11 +23,16 @@ CREATE TABLE IF NOT EXISTS customers (
   id TEXT PRIMARY KEY, merchant_id TEXT NOT NULL, name TEXT NOT NULL, email TEXT DEFAULT '',
   active INTEGER DEFAULT 1, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS customers_merchant_idx ON customers (merchant_id);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY, merchant_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
 """
+# columns added after the first release: (table, column, definition)
+MIGRATIONS = [("merchants", "email", "TEXT"), ("merchants", "password_hash", "TEXT DEFAULT ''")]
+POST_MIGRATION = "CREATE UNIQUE INDEX IF NOT EXISTS merchants_email_idx ON merchants (email);"
 
 PAYMENT_COLS = ("id, merchant_id, customer_id, amount, currency, description, idempotency_key, "
                 "status, tx_id, failure_code, failure_message, created_at, updated_at")
-MERCHANT_COLS = "id, name, api_key_hash, payout_address, active"
+MERCHANT_COLS = "id, name, api_key_hash, payout_address, active, email, password_hash"
 CUSTOMER_COLS = "id, merchant_id, name, email, active, created_at"
 
 
@@ -36,6 +41,11 @@ class _Base:
         self.path = path
         with self._conn() as c:
             c.executescript(SCHEMA)
+            for table, column, definition in MIGRATIONS:
+                existing = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+                if column not in existing:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            c.executescript(POST_MIGRATION)
 
     @contextmanager
     def _conn(self):
@@ -98,19 +108,62 @@ class SqlitePaymentRepository(_Base):
 
 class SqliteMerchantRepository(_Base):
     def add(self, m: Merchant) -> None:
+        try:
+            with self._conn() as c:
+                c.execute(f"INSERT INTO merchants ({MERCHANT_COLS}) VALUES (?,?,?,?,?,?,?)",
+                          (m.id, m.name, m.api_key_hash, m.payout_address, int(m.active),
+                           m.email or None, m.password_hash))
+        except sqlite3.IntegrityError as e:
+            if "email" in str(e):
+                raise DuplicateEmail()
+            raise
+
+    def update(self, m: Merchant) -> None:
         with self._conn() as c:
-            c.execute(f"INSERT INTO merchants ({MERCHANT_COLS}) VALUES (?,?,?,?,?)",
-                      (m.id, m.name, m.api_key_hash, m.payout_address, int(m.active)))
+            c.execute("UPDATE merchants SET name=?, api_key_hash=?, payout_address=?, active=?, "
+                      "email=?, password_hash=? WHERE id=?",
+                      (m.name, m.api_key_hash, m.payout_address, int(m.active), m.email or None,
+                       m.password_hash, m.id))
+
+    def get(self, merchant_id: str) -> Optional[Merchant]:
+        return self._one("id=?", merchant_id)
 
     def get_by_key_hash(self, key_hash: str) -> Optional[Merchant]:
+        return self._one("api_key_hash=?", key_hash)
+
+    def get_by_email(self, email: str) -> Optional[Merchant]:
+        return self._one("email=?", email)
+
+    def _one(self, where: str, value: str) -> Optional[Merchant]:
         with self._conn() as c:
-            r = c.execute(f"SELECT {MERCHANT_COLS} FROM merchants WHERE api_key_hash=?",
-                          (key_hash,)).fetchone()
+            r = c.execute(f"SELECT {MERCHANT_COLS} FROM merchants WHERE {where}", (value,)).fetchone()
         if r is None:
             return None
         d = dict(r)
         d["active"] = bool(d["active"])
+        d["password_hash"] = d["password_hash"] or ""
         return Merchant(**d)
+
+
+class SqliteSessionRepository(_Base):
+    def add(self, s: Session) -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO sessions (token_hash, merchant_id, expires_at) VALUES (?,?,?)",
+                      (s.token_hash, s.merchant_id, s.expires_at))
+
+    def get(self, token_hash: str) -> Optional[Session]:
+        with self._conn() as c:
+            r = c.execute("SELECT token_hash, merchant_id, expires_at FROM sessions WHERE token_hash=?",
+                          (token_hash,)).fetchone()
+        return Session(**dict(r)) if r else None
+
+    def delete(self, token_hash: str) -> None:
+        with self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+
+    def delete_expired(self, now: int) -> None:
+        with self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
 
 
 class SqliteCustomerRepository(_Base):

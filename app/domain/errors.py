@@ -28,6 +28,22 @@ class AuthenticationError(GatewayError):
     code, http_status = "UNAUTHORIZED", 401
 
 
+class InvalidCredentials(GatewayError):
+    code, http_status = "INVALID_CREDENTIALS", 401
+
+
+class CsrfError(GatewayError):
+    code, http_status = "CSRF_CHECK_FAILED", 403
+
+
+class EmailTaken(GatewayError):
+    code, http_status = "EMAIL_TAKEN", 409
+
+
+class TooManyAttempts(GatewayError):
+    code, http_status = "TOO_MANY_ATTEMPTS", 429
+
+
 class ValidationError(GatewayError):
     code, http_status = "VALIDATION_ERROR", 400
 
@@ -84,6 +100,10 @@ class InternalError(PaymentError):
 
 class DuplicatePayment(Exception):
     """Raised by the repository when (merchant, idempotency_key) already exists."""
+
+
+class DuplicateEmail(Exception):
+    """Raised by the repository when the merchant email is already registered."""
 
 
 class DuplicateCustomer(Exception):

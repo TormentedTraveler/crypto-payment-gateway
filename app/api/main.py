@@ -1,30 +1,32 @@
-"""HTTP layer only: parse, authenticate, call the service, map results to HTTP."""
+"""HTTP layer only: parse, authenticate, call the service, map results to HTTP.
+
+Two ways to authenticate:
+- people (the Next.js dashboard): email + password -> HttpOnly session cookie
+- merchant servers: X-API-Key header
+Cookie-authenticated writes must send `X-Requested-With: pgs-dashboard`. A custom header cannot be
+sent cross-site without a CORS preflight (which this API never allows), so this blocks CSRF.
+"""
 from __future__ import annotations
 
 import hmac
 import logging
-from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi import Depends, FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.container import Container, build_container
-from app.domain.errors import AuthenticationError, GatewayError, http_status_for
+from app.domain.errors import AuthenticationError, CsrfError, GatewayError, http_status_for
 from app.domain.models import Customer, Merchant, Payment, PaymentRequest
+from app.services.accounts import SESSION_TTL
 from app.services.payment_service import MAX_AMOUNT
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-UI_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; "
-                               "img-src 'self' data:; frame-ancestors 'none'",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-}
+SESSION_COOKIE = "pgs_session"
+CSRF_HEADER_VALUE = "pgs-dashboard"
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 class PaymentIn(BaseModel):
@@ -38,6 +40,19 @@ class PaymentIn(BaseModel):
 class MerchantIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     payout_address: str = Field(default="", max_length=100, description="empty = gateway generates one")
+    email: str = Field(default="", max_length=254, description="optional: enables dashboard sign-in")
+    password: str = Field(default="", max_length=128)
+
+
+class SignupIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100, description="business name")
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=128)
 
 
 class CustomerIn(BaseModel):
@@ -60,7 +75,7 @@ class MineIn(BaseModel):
 
 def create_app(container: Container | None = None) -> FastAPI:
     c = container or build_container()
-    app = FastAPI(title="Payment Gateway Service", version="2.0.0")
+    app = FastAPI(title="Payment Gateway Service", version="3.0.0")
 
     @app.exception_handler(GatewayError)
     async def gateway_error(_: Request, e: GatewayError):
@@ -75,8 +90,22 @@ def create_app(container: Container | None = None) -> FastAPI:
                             status_code=400)
 
     # ------------------------------------------------------------ dependencies
-    def merchant_dep(x_api_key: str | None = Header(default=None)) -> Merchant:
-        return c.auth.authenticate(x_api_key)
+    def check_csrf(request: Request) -> None:
+        if request.method not in SAFE_METHODS and \
+                request.headers.get("x-requested-with") != CSRF_HEADER_VALUE:
+            raise CsrfError("Missing X-Requested-With header")
+
+    def session_merchant(request: Request) -> Merchant:
+        merchant = c.accounts.merchant_for_session(request.cookies.get(SESSION_COOKIE))
+        check_csrf(request)
+        return merchant
+
+    def merchant_dep(request: Request, x_api_key: str | None = Header(default=None)) -> Merchant:
+        if x_api_key:
+            return c.auth.authenticate(x_api_key)
+        if request.cookies.get(SESSION_COOKIE):
+            return session_merchant(request)
+        raise AuthenticationError("Sign in, or send an X-API-Key header")
 
     def admin_dep(x_admin_token: str | None = Header(default=None)) -> None:
         if not c.settings.admin_token or not hmac.compare_digest(x_admin_token or "", c.settings.admin_token):
@@ -98,28 +127,65 @@ def create_app(container: Container | None = None) -> FastAPI:
         return {"customer_id": cu.id, "name": cu.name, "email": cu.email, "active": cu.active,
                 "created_at": cu.created_at, "balance": balance}
 
+    def merchant_view(m: Merchant) -> dict:
+        return {"merchant_id": m.id, "name": m.name, "email": m.email, "payout_address": m.payout_address}
+
+    def set_session(response: Response, token: str) -> None:
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL, httponly=True,
+                            samesite="strict", secure=c.settings.cookie_secure, path="/")
+
     # --------------------------------------------------------------- endpoints
     @app.get("/health")
     def health():
         return {"status": "ok"}
 
-    @app.get("/api/config")
+    @app.get("/config")
     def config():
         return {"currency": "BTC", "wallet_backend": c.settings.wallet_backend,
-                "faucet_enabled": c.faucet.enabled,
+                "faucet_enabled": c.faucet.enabled, "signup_enabled": c.accounts.allow_signup,
                 "required_confirmations": c.settings.required_confirmations}
 
-    @app.post("/admin/merchants", status_code=201, dependencies=[Depends(admin_dep)])
-    def register_merchant(body: MerchantIn):
-        m, api_key = c.auth.register(body.name, body.payout_address)
-        return {"merchant_id": m.id, "name": m.name, "payout_address": m.payout_address,
-                "api_key": api_key, "note": "store the key now, it is shown once"}
+    # ---- accounts (dashboard)
+    @app.post("/auth/signup", status_code=201)
+    def signup(body: SignupIn, request: Request, response: Response):
+        check_csrf(request)
+        merchant, token = c.accounts.signup(body.name, body.email, body.password)
+        set_session(response, token)
+        return merchant_view(merchant)
+
+    @app.post("/auth/login")
+    def login(body: LoginIn, request: Request, response: Response):
+        check_csrf(request)
+        merchant, token = c.accounts.login(body.email, body.password)
+        set_session(response, token)
+        return merchant_view(merchant)
+
+    @app.post("/auth/logout", status_code=204)
+    def logout(request: Request, response: Response):
+        check_csrf(request)
+        c.accounts.logout(request.cookies.get(SESSION_COOKIE))
+        response.delete_cookie(SESSION_COOKIE, path="/")
 
     @app.get("/merchant/me")
     def me(merchant: Merchant = Depends(merchant_dep)):
-        return {"merchant_id": merchant.id, "name": merchant.name,
-                "payout_address": merchant.payout_address}
+        return merchant_view(merchant)
 
+    @app.post("/merchant/api-key")
+    def rotate_api_key(merchant: Merchant = Depends(session_merchant)):
+        """Signed-in people only (not API keys): issue a new key, the old one stops working."""
+        return {"api_key": c.accounts.rotate_api_key(merchant),
+                "note": "store the key now, it is shown once"}
+
+    # ---- admin
+    @app.post("/admin/merchants", status_code=201, dependencies=[Depends(admin_dep)])
+    def register_merchant(body: MerchantIn):
+        if body.email or body.password:
+            m, api_key = c.accounts.create_account(body.name, body.email, body.password, body.payout_address)
+        else:
+            m, api_key = c.auth.register(body.name, body.payout_address)
+        return merchant_view(m) | {"api_key": api_key, "note": "store the key now, it is shown once"}
+
+    # ---- customers
     @app.post("/customers", status_code=201)
     def create_customer(body: CustomerIn, merchant: Merchant = Depends(merchant_dep)):
         return customer_view(c.customers.create(merchant, body.customer_id, body.name, body.email))
@@ -145,6 +211,7 @@ def create_app(container: Container | None = None) -> FastAPI:
     def mine(body: MineIn, _: Merchant = Depends(merchant_dep)):
         return {"mined": c.faucet.mine(body.blocks)}
 
+    # ---- payments
     @app.post("/payments")
     def create_payment(body: PaymentIn, merchant: Merchant = Depends(merchant_dep)):
         payment, created = c.payments.create_payment(merchant, PaymentRequest(**body.model_dump()))
@@ -159,19 +226,6 @@ def create_app(container: Container | None = None) -> FastAPI:
     def get_payment(payment_id: str, merchant: Merchant = Depends(merchant_dep)):
         return respond(c.payments.get_payment(merchant, payment_id), created=False)
 
-    # ---------------------------------------------------------------------- UI
-    @app.get("/", include_in_schema=False)
-    def index():
-        return FileResponse(WEB_DIR / "index.html", headers=UI_HEADERS)
-
-    @app.middleware("http")
-    async def ui_security_headers(request: Request, call_next):
-        response = await call_next(request)
-        if request.url.path.startswith("/static/"):
-            response.headers.update(UI_HEADERS)
-        return response
-
-    app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
     return app
 
 

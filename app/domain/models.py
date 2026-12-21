@@ -54,6 +54,16 @@ class Merchant:
     api_key_hash: str
     payout_address: str    # where collected money is sent
     active: bool = True
+    email: Optional[str] = None      # dashboard login; None = API-key-only merchant
+    password_hash: str = ""          # scrypt, see services.accounts.PasswordHasher
+
+
+@dataclass
+class Session:
+    """A signed-in dashboard session. Only the SHA-256 of the cookie token is stored."""
+    token_hash: str
+    merchant_id: str
+    expires_at: int        # unix seconds
 
 
 @dataclass

@@ -40,14 +40,16 @@ class MerchantAuthenticator:
             raise AuthenticationError("Invalid or blocked API key")
         return m
 
-    def register(self, name: str, payout_address: str = "") -> Tuple[Merchant, str]:
+    def register(self, name: str, payout_address: str = "", email: Optional[str] = None,
+                 password_hash: str = "") -> Tuple[Merchant, str]:
         name, payout_address = name.strip(), payout_address.strip()
         if not name:
-            raise ValidationError("merchant name is required")
+            raise ValidationError("business name is required")
         merchant_id = str(uuid.uuid4())
         api_key = secrets.token_urlsafe(32)
         payout = payout_address or self._wallets.new_payout_address(merchant_id)
-        m = Merchant(id=merchant_id, name=name, api_key_hash=hash_key(api_key), payout_address=payout)
+        m = Merchant(id=merchant_id, name=name, api_key_hash=hash_key(api_key), payout_address=payout,
+                     email=email, password_hash=password_hash)
         self._merchants.add(m)
         return m, api_key  # plain key is shown once, only the hash is stored
 
@@ -154,8 +156,10 @@ class ReceiptGenerator:
                 "issued_at": p.updated_at}
 
     def build_error(self, p: Payment) -> dict:
-        return {"payment_id": p.id, "customer_id": p.customer_id, "amount": p.amount,
-                "status": p.status.value, "created_at": p.created_at,
+        return {"payment_id": p.id, "merchant_id": p.merchant_id, "customer_id": p.customer_id,
+                "amount": p.amount, "currency": p.currency, "description": p.description,
+                "tx_id": p.tx_id, "status": p.status.value, "created_at": p.created_at,
+                "issued_at": p.updated_at,
                 "error": {"code": p.failure_code, "message": p.failure_message}}
 
     def summary(self, p: Payment) -> dict:
